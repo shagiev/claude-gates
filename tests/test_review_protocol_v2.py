@@ -149,9 +149,9 @@ def test_b10_non_blocking_still_carries_over(led, sev):
 
 
 def test_b18_open_blocking_finding_survives_baseline_change(led):
-    """outage → частичный critical → аварийный skip → сдвиг baseline: находка обязана выжить."""
+    """первый ревьюер дал critical, панель остановлена → аварийный skip → сдвиг baseline: находка обязана выжить."""
     L = g.load_findings_ledger("base-old")
-    g.merge_round(L, [("critical", "Money leak", "codex")], partial=True)
+    g.merge_round(L, [("critical", "Money leak", "codex")], all_reviewers_ran=False)
     g.save_findings_ledger(L)
     L2 = g.load_findings_ledger("base-new")               # baseline сдвинулся (деплой прошёл)
     survivors = [f for f in L2["findings"].values()
