@@ -300,7 +300,7 @@ def test_r7_new_release_rechecks_preexisting_tag_and_drafts_mismatch(tmp_path, m
 
 def test_r8_r9_missing_asset_is_added_but_conflicting_or_clobber_is_not(tmp_path, monkeypatch):
     artifact = _artifact(tmp_path)
-    gh = FakeGh({"tagName": "v9.9.9", "assets": [{"name": "gates-9.9.9.zip"}]})
+    gh = FakeGh({"tagName": "v9.9.9", "isDraft": True, "assets": [{"name": "gates-9.9.9.zip"}]})
     monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs: None)
     gr.publish_release(artifact, gh=gh)
     assert len(gh.uploads) == 1
@@ -310,7 +310,7 @@ def test_r8_r9_missing_asset_is_added_but_conflicting_or_clobber_is_not(tmp_path
 
 def test_r9_existing_assets_are_verified_before_missing_upload(tmp_path, monkeypatch):
     artifact = _artifact(tmp_path)
-    gh = FakeGh({"tagName": "v9.9.9", "assets": [{"name": "gates-9.9.9.zip"}]})
+    gh = FakeGh({"tagName": "v9.9.9", "isDraft": True, "assets": [{"name": "gates-9.9.9.zip"}]})
     calls = []
 
     def verify(*args, **kwargs):
@@ -318,14 +318,14 @@ def test_r9_existing_assets_are_verified_before_missing_upload(tmp_path, monkeyp
 
     monkeypatch.setattr(gr, "download_and_verify", verify)
     gr.publish_release(artifact, gh=gh)
-    # §12 D7: старый asset, весь черновик, публичный URL
+    # старый asset, весь черновик, публичный URL
     assert calls == [(True, False), (True, True), (True, True)]
     assert len(gh.uploads) == 1
 
 
 def test_r9_corrupt_existing_asset_blocks_missing_upload(tmp_path, monkeypatch):
     artifact = _artifact(tmp_path)
-    gh = FakeGh({"tagName": "v9.9.9", "assets": [{"name": "gates-9.9.9.zip"}]})
+    gh = FakeGh({"tagName": "v9.9.9", "isDraft": True, "assets": [{"name": "gates-9.9.9.zip"}]})
     monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs:
                         (_ for _ in ()).throw(gr.ReleaseError("corrupt existing asset")))
     with pytest.raises(gr.ReleaseError, match="corrupt existing"):
@@ -1099,15 +1099,13 @@ def test_r38_draft_retry_uses_authenticated_asset_download(tmp_path, monkeypatch
     assert {"--draft=false", "--prerelease=true", "--latest=false"} <= set(edits[0])
 
 
-def test_r38_existing_latest_returns_to_prerelease_before_host_mutation(tmp_path, monkeypatch):
+def test_d7_verified_latest_release_keeps_its_status(tmp_path, monkeypatch):
     artifact = _artifact(tmp_path)
     gh = FakeGh({"tagName": "v9.9.9", "isDraft": False, "isPrerelease": False, "assets": [
         {"name": "gates-9.9.9.zip"}, {"name": "gates-9.9.9.zip.sha256"}]})
     monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs: None)
     gr.publish_release(artifact, gh=gh)
-    edits = [call for call in gh.calls if call[:2] == ["release", "edit"]]
-    assert len(edits) == 1
-    assert {"--draft=false", "--prerelease=true", "--latest=false"} <= set(edits[0])
+    assert not any(call[:2] == ["release", "edit"] for call in gh.calls)
 
 
 def test_r38_release_state_schema_drift_is_fatal(tmp_path, monkeypatch):
@@ -1163,7 +1161,7 @@ def test_r32_gh_uses_scrubbed_environment(monkeypatch):
 
 def test_r38_download_verification_failure_marks_release_draft(tmp_path, monkeypatch):
     artifact = _artifact(tmp_path)
-    gh = FakeGh({"tagName": "v9.9.9", "isDraft": False, "isPrerelease": True, "assets": [
+    gh = FakeGh({"tagName": "v9.9.9", "isDraft": True, "isPrerelease": True, "assets": [
         {"name": "gates-9.9.9.zip"}, {"name": "gates-9.9.9.zip.sha256"}]})
     monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs:
                         (_ for _ in ()).throw(gr.ReleaseError("digest mismatch")))
@@ -1346,39 +1344,33 @@ def _incomplete_public():
             "assets": [{"name": "gates-9.9.9.zip.sha256"}]}
 
 
-def test_d7_missing_bytes_are_uploaded_only_into_a_draft(tmp_path, monkeypatch):
-    world = ReleaseWorld(monkeypatch, release=_incomplete_public(), tag=SHA)
-    gr.publish_release(_artifact(tmp_path), gh=world)
-    assert world.log == ["draft", "verify-draft", "upload", "verify-draft", "publish", "verify-public"]
+def _public(*assets):
+    return {**_incomplete_public(), "assets": [{"name": name} for name in assets]}
 
 
-@pytest.mark.parametrize("fails", ["edit", "upload"])
-def test_d7_lost_response_never_leaves_unverified_bytes_public(tmp_path, monkeypatch, fails):
-    world = ReleaseWorld(monkeypatch, release=_incomplete_public(), tag=SHA)
-
-    def lost(args):
-        if args[:2] == ["release", "edit"] and fails == "edit":
-            return subprocess.CompletedProcess(args, 1, "", "timeout")
-        out = world(args)
-        return subprocess.CompletedProcess(args, 1, "", "timeout") \
-            if args[:2] == ["release", fails] else out
-
-    with pytest.raises(gr.ReleaseError, match="timeout"):
-        gr.publish_release(_artifact(tmp_path), gh=lost)
-    assert "publish" not in world.log
-    assert "upload" not in world.log if fails == "edit" else world.release["isDraft"] is True
+@pytest.mark.parametrize("release,bad", [
+    (_public("gates-9.9.9.zip"), ()), (_public("gates-9.9.9.zip.sha256"), ()),
+    (_public("gates-9.9.9.zip", "gates-9.9.9.zip.sha256"), {"verify-public"})])
+def test_d7_a_public_release_is_neither_hidden_nor_changed(tmp_path, monkeypatch, release, bad):
+    world = ReleaseWorld(monkeypatch, release=release, tag=SHA)
+    world.bad = bad
+    with pytest.raises(gr.ReleaseError, match="новой версией"):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.release["isDraft"] is False
+    assert not {"draft", "upload", "publish"} & set(world.log)
 
 
-def test_d7_retry_after_a_failed_upload_trusts_the_existing_tag(tmp_path, monkeypatch):
-    release = {**_incomplete_public(), "targetCommitish": "main"}
+def test_d7_a_draft_with_a_tag_is_completed_and_trusts_the_tag(tmp_path, monkeypatch):
+    release = {**_incomplete_public(), "isDraft": True, "targetCommitish": "main"}
     world = ReleaseWorld(monkeypatch, release=release, tag=SHA)
     fail = lambda args: subprocess.CompletedProcess(args, 1, "", "HTTP 502") \
         if args[:2] == ["release", "upload"] else world(args)
     with pytest.raises(gr.ReleaseError, match="502"):
         gr.publish_release(_artifact(tmp_path), gh=fail)
     assert world.release["isDraft"] is True
+    world.log.clear()
     gr.publish_release(_artifact(tmp_path), gh=world)
-    assert world.release["isDraft"] is False
+    assert world.log == ["verify-draft", "upload", "verify-draft", "publish", "verify-public"]
 
 
 def test_d6_lost_publish_response_is_recovered_by_a_retry(tmp_path, monkeypatch):
@@ -1493,6 +1485,36 @@ def test_c1_kimi_is_not_contacted_when_claude_failed_first(harness, monkeypatch)
     assert set(saved["channels"]) == {"claude", "kimi"}      # на диске снимок полный
 
 
+def _publication(harness, first):
+    publish = dg.build_and_publish
+    harness.setattr(dg, "build_and_publish", lambda pin: {**publish(pin), "first_publication": first})
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_c4_only_a_release_first_published_now_becomes_a_draft(harness, monkeypatch, capsys, first):
+    """`vps` пропущен через GATES_HOSTS и может стоять на этом релизе — драйвер его не видит."""
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    monkeypatch.setenv("GATES_HOSTS", "canary")
+    _publication(harness, first)
+    host.rules[("canary", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+        {"channel": "claude", "code": "tree", "text": "bad tree"}]}
+    assert dg.main([]) == 2
+    assert len(host.drafts) == (1 if first else 0)
+    assert ("остаётся публичным" in capsys.readouterr().err) is not first
+
+
+@pytest.mark.parametrize("release,tag,first", [
+    (None, None, True), (None, SHA, False), ({"isDraft": True}, None, True),
+    ({"isDraft": True}, SHA, False), ({"isDraft": False}, SHA, False)])
+def test_c4_first_publication_is_read_from_the_release_itself(tmp_path, monkeypatch, release, tag, first):
+    full = {"tagName": "v9.9.9", "isPrerelease": True, "targetCommitish": SHA,
+            "assets": [{"name": "gates-9.9.9.zip"}, {"name": "gates-9.9.9.zip.sha256"}]}
+    artifact = _artifact(tmp_path)
+    gr.publish_release(artifact, gh=ReleaseWorld(
+        monkeypatch, release={**full, **release} if release else None, tag=tag))
+    assert artifact["first_publication"] is first
+
+
 def test_c1a_rejected_before_install_is_not_rolled_back(harness, monkeypatch):
     host = Host(monkeypatch, harness)
     host.rules[("canary", "update")] = {"ok": False, "mutated": False, "problems": [
@@ -1578,13 +1600,15 @@ def test_c4_kimi_already_on_the_candidate_is_verified_but_not_reinstalled(harnes
     assert host.of("kimi", "verify")
 
 
-def test_c4_rejected_candidate_never_needs_its_own_url_for_rollback(harness, monkeypatch):
+def test_c4_rejected_release_stays_reachable_while_kimi_runs_it(harness, monkeypatch, capsys):
     host = Host(monkeypatch, harness, kimi_version="9.9.9")
+    _publication(harness, False)
     harness.setattr(dg, "snapshot", _same_release(host))
     host.rules[("canary", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
         {"channel": "claude", "code": "tree", "text": "bad tree"}]}
     assert dg.main([]) == 2
-    assert host.drafts and host.of("claude", "restore") and not host.of("kimi", "restore")
+    assert host.of("claude", "restore") and not host.of("kimi", "restore")
+    assert host.drafts == [] and "остаётся публичным" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("ok", [True, False])
@@ -1610,12 +1634,13 @@ def test_c4_nothing_to_update_keeps_the_previous_restore_target(harness, monkeyp
 
 def test_c4_untouched_canary_kimi_is_not_restored_when_the_next_host_fails(harness, monkeypatch):
     host = Host(monkeypatch, harness, hosts=("canary", "vps"), kimi_version="9.9.9")
+    _publication(harness, False)
     harness.setattr(dg, "snapshot", _same_release(host))
     host.rules[("vps", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
         {"channel": "claude", "code": "tree", "text": "bad tree"}]}
     host.rules[("canary", "verify", "kimi")] = {"error": "локальная сверка недоступна"}
     assert dg.main([]) == 2
-    assert host.drafts and not host.of("kimi", "restore")
+    assert host.drafts == [] and not host.of("kimi", "restore")
     assert {c[0] for c in host.of("claude", "restore")} == {"canary", "vps"}
 
 

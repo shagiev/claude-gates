@@ -842,7 +842,10 @@ def main(argv=None) -> int:
             _say(f"[deploy] ✗ {abort}")
             if not abort.mutated and cohort:
                 cohort.pop()                     # update доказал, что текущий хост не изменён
-            if abort.artifact:
+            if abort.artifact and not artifact.get("first_publication"):
+                _say("[deploy] ⚠️ release остаётся публичным: он публиковался раньше, и на его URL "
+                     "может стоять Kimi. Нужен релиз с новой версией")       # §13 C4
+            elif abort.artifact:
                 try:
                     gr.mark_release_draft(artifact)
                 except Exception as draft_exc:   # noqa: BLE001 — откат важнее draft (§13 R3)

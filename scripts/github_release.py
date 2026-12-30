@@ -274,12 +274,16 @@ def _require_tag_target(artifact: dict, tag: str, gh, *, may_be_absent=False) ->
 
 
 def publish_release(artifact: dict, gh=None) -> None:
+    """Публикует только проверенный черновик. Уже публичный релиз не меняет и не прячет: на его URL
+    может стоять Kimi любого хоста (§13 C4). Ставит `artifact["first_publication"]` — до этого
+    запуска релиз публичным не был; существующий тег значит, что был."""
     gh = gh or _gh
     identity = release_identity(artifact["version"])
     tag = identity["tag"]
     view = gh(["release", "view", tag, "--repo", REPOSITORY, "--json",
                "tagName,isDraft,isPrerelease,targetCommitish,assets"])
     exists = view.returncode == 0
+    artifact["first_publication"] = False
     if not exists and "release not found" not in (view.stderr or "").lower():
         raise ReleaseError(f"Release {tag} не прочитан: {_clean_error(view)}")
     if exists:
@@ -307,21 +311,30 @@ def publish_release(artifact: dict, gh=None) -> None:
                      "--notes", f"Gates {artifact['version']} from reviewed commit {artifact['sha']}",
                      "--draft", "--prerelease", "--latest=false"])
         release, missing = {"isDraft": True, "isPrerelease": True}, []
+    if not release["isDraft"]:
+        if missing:                        # §12 D7
+            raise ReleaseError(f"публичный Release {tag} неполон: нет "
+                               f"{', '.join(Path(path).name for path in missing)}. "
+                               "Нужен релиз с новой версией")
+        try:
+            download_and_verify(artifact, gh=gh, draft=False)
+        except ReleaseTransportError:
+            raise
+        except ReleaseError as exc:
+            raise ReleaseError(f"публичный Release {tag} не совпал: {exc}. "
+                               "Нужен релиз с новой версией") from exc
+        return
     try:
         if missing:
-            if not release["isDraft"]:     # байты грузим только в черновик (§12 D7)
-                mark_release_draft(artifact, gh=gh)
-                release["isDraft"] = True
-            download_and_verify(artifact, gh=gh, draft=release["isDraft"],
+            download_and_verify(artifact, gh=gh, draft=True,
                                 verify_zip=identity["asset"] in assets,
                                 verify_checksum=identity["checksum_asset"] in assets)
             _run_gh(gh, ["release", "upload", tag, *missing, "--repo", REPOSITORY])
-        download_and_verify(artifact, gh=gh, draft=release["isDraft"])
-        if release["isDraft"]:             # публикуем только проверенное (§12)
-            _require_tag_target(artifact, tag, gh, may_be_absent=True)
-            _publish_prerelease(tag, gh)
-            _require_tag_target(artifact, tag, gh)
-            download_and_verify(artifact, gh=gh, draft=False)
+        download_and_verify(artifact, gh=gh, draft=True)
+        artifact["first_publication"] = not _require_tag_target(artifact, tag, gh, may_be_absent=True)
+        _publish_prerelease(tag, gh)
+        _require_tag_target(artifact, tag, gh)
+        download_and_verify(artifact, gh=gh, draft=False)
     except ReleaseTransportError:
         raise
     except ReleaseError as exc:
@@ -330,8 +343,6 @@ def publish_release(artifact: dict, gh=None) -> None:
         except ReleaseError as draft_exc:
             raise ReleaseError(f"{exc}; release не переведён в draft: {draft_exc}") from exc
         raise
-    if not release["isDraft"] and not release["isPrerelease"]:
-        _publish_prerelease(tag, gh)
 
 
 def _publish_prerelease(tag: str, gh) -> None:

@@ -48,7 +48,7 @@ def harness(monkeypatch, tmp_path):
     monkeypatch.setattr(dg, "check_review_evidence", lambda sha: None)
     monkeypatch.setattr(dg, "build_and_publish", lambda pin: {
         **dg.gr.release_identity("9.9.9"), "sha": pin["sha"], "tree": pin["tree"],
-        "zip_sha256": "0" * 64})
+        "zip_sha256": "0" * 64, "first_publication": True})
     monkeypatch.setattr(dg.gr, "mark_release_latest", lambda artifact: None)
     monkeypatch.setattr(dg.gr, "mark_release_draft", lambda artifact: None)
     monkeypatch.setattr(dg, "session_inventory", lambda hosts: {
