@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -428,9 +429,9 @@ def test_r1_r39_review_evidence_is_checked_before_release(harness, monkeypatch):
     assert events == []
 
 
-def test_r25_inventory_requires_kimi_and_all_channels_are_explicit():
+def test_r25_inventory_channels_are_explicit():
     hosts = dg.read_inventory()
-    assert hosts and all("kimi" in host["channels"] for host in hosts)
+    assert hosts and all(host["channels"] == ["claude", "codex"] for host in hosts)  # kimi снят: его хук
     assert set(dv.CHANNELS) == {"claude", "codex", "kimi"}
     assert dv.installed("unknown")["state"] == "undetermined"
 
@@ -1796,3 +1797,242 @@ def test_r3_crash_of_one_host_rollback_does_not_stop_the_next(harness, monkeypat
 
     harness.setattr(dg, "rollback", rollback)
     assert dg.main([]) == 2 and rolled == ["canary", "vps"]
+
+
+@pytest.mark.parametrize("channels", [
+    None, {}, {"claude": {"state": "installed"}}, {"claude": {"state": "installed"}, "kimi": None},
+    {"claude": {"state": "installed"}, "kimi": {}},
+    {"claude": {"state": "installed", "registry": "/r"}, "kimi": {"state": "installed", "kimi_home": "/k"},
+     "codex": {"state": "absent", "codex_home": "/c"}},
+    {"claude": {"state": "installed", "registry": "/r"}, "kimi": {"state": "absent"}},
+    {"claude": {"state": "absent"}, "kimi": {"state": "absent", "kimi_home": "/k"}},
+    {"claude": {"state": "installed", "registry": "/r"}, "kimi": {"state": "иное", "kimi_home": "/k"}}])
+def test_r4_snapshot_must_name_exactly_the_requested_channels(monkeypatch, channels):
+    monkeypatch.setattr(dg, "agent", lambda *_a: {"channels": channels})
+    with pytest.raises(dg.DeployAbort, match="схема"):
+        dg.snapshot("h", ["claude", "kimi"])
+
+
+def test_r4_complete_snapshot_is_accepted(monkeypatch):
+    infos = {"claude": {**_CLAUDE_SNAP, "registry": "/r"}, "kimi": {"state": "absent", "kimi_home": "/k"},
+             "codex": {"state": "undetermined", "why": "нет CLI"}}
+    monkeypatch.setattr(dg, "agent", lambda *_a: {"channels": infos})
+    assert dg.snapshot("h", ["claude", "codex", "kimi"])["channels"] == infos
+
+
+def test_r4_restore_addresses_match_what_restore_actually_requires():
+    """Таблица адресов не должна разойтись с `cmd_restore`: без адреса он обязан отвечать no-target."""
+    for (ch, state), key in dg._RESTORE_ADDRESS.items():
+        snap = {"state": state, **dict.fromkeys(
+            ("registry", "toplevel", "codex_home", "kimi_home"), "/нет/такого"), key: ""}
+        out = dv.cmd_restore(json.dumps({"channel": ch, "snapshot": snap}))
+        assert [p["code"] for p in out["problems"]] == ["no-target"], (ch, state, key)
+
+
+def test_r5_failed_promotion_leaves_a_record_and_asks_for_a_retry(harness, monkeypatch, capsys):
+    host = Host(monkeypatch, harness)
+
+    def fails(_artifact):
+        raise gr.ReleaseError("rc=1")
+
+    harness.setattr(dg.gr, "mark_release_latest", fails)
+    assert dg.main([]) == 4
+    assert not host.of("claude", "restore") and not (dg.STATE / "stable").exists()
+    assert json.loads((dg.STATE / "pending").read_text())["status"] == "installed"
+    assert "Повтори make deploy" in capsys.readouterr().err
+
+
+def _fleet(monkeypatch, harness, trees=None):
+    """Хост с claude и codex, где `update` действительно меняет то, что вернёт следующий снимок."""
+    host = Host(monkeypatch, harness)
+    new = dg.pinned_identity()
+    live = {"claude": dict(_CLAUDE_SNAP), "codex": {**_CLAUDE_SNAP, "version": "1.0.0+codex"}}
+    ticks = iter(range(10, 60))
+    harness.setattr(dg, "read_inventory", lambda: [{"id": "canary", "channels": ["claude", "codex"]}])
+    harness.setattr(dg, "expected_tree", lambda sha: (trees or {}).get(sha) or (
+        new["tree"] if sha == new["sha"] else {"x": "old"}))
+    harness.setattr(dg, "snapshot", lambda h, _c: {
+        "host": h, "ts": f"2026-01-01T00:00:{next(ticks)}+00:00", "channels": json.loads(json.dumps(live))})
+
+    def cli(name, argv, *_a):
+        ch = argv[0]
+        host.calls.append((name, "cli", ch))
+        live[ch].update(version=new["version"][ch], sha=new["sha"])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(dg, "on_host", cli)
+    return host, live
+
+
+def _no_latest(_artifact):
+    raise gr.ReleaseError("rc=1")
+
+
+def test_r5_repeated_deploy_keeps_the_original_restore_target(harness, monkeypatch):
+    host, _live_now = _fleet(monkeypatch, harness)
+    harness.setattr(dg.gr, "mark_release_latest", _no_latest)
+    assert dg.main([]) == 4
+    first = len(host.of("claude", "cli"))
+    assert first and dg.main([]) == 4
+    harness.setattr(dg.gr, "mark_release_latest", lambda _a: None)
+    assert dg.main([]) == 0
+    assert len(host.of("claude", "cli")) == first and len(list(dg.STATE.glob("canary-*.json"))) == 1
+    restored = []
+    harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
+    harness.setattr(dg, "rollback", lambda _h, snap: restored.append(snap) or [])
+    assert dg.main(["--restore", "canary"]) == 0
+    assert {i["sha"] for i in restored[0]["channels"].values()} == {"o" * 40}
+
+
+def test_r5_only_the_outdated_channel_is_updated_and_rolled_back(harness, monkeypatch):
+    host, live = _fleet(monkeypatch, harness)
+    live["claude"].update(version="9.9.9", sha="s" * 40)
+    host.rules[("canary", "verify", "claude+codex")] = {"ok": False, "channels": {}, "problems": [
+        {"channel": "codex", "code": "smoke", "text": "x"}]}
+    assert dg.main([]) == 2
+    assert not host.of("claude", "cli") and host.of("codex", "cli")
+    assert not host.of("claude", "restore") and host.of("codex", "restore")
+    host.calls.clear()
+    live["codex"].update(version="1.0.0+codex", sha="o" * 40)
+    host.rules.clear()
+    harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
+    assert dg.main(["--restore", "canary"]) == 0
+    assert not host.of("claude") and host.of("codex", "restore")
+
+
+def test_r5_a_stop_right_after_the_record_does_not_roll_back(harness, monkeypatch, stop_signals):
+    host = Host(monkeypatch, harness)
+    real = dg.os.replace
+
+    def replace(src, dst):
+        real(src, dst)
+        if str(dst).endswith("pending"):
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(dg.os, "replace", replace)
+    assert dg.main([]) == 0
+    assert not host.of("claude", "restore")
+    assert signal.getsignal(signal.SIGINT) is stop_signals
+
+
+@pytest.mark.parametrize("same_tree", [True, False])
+def test_r5_the_candidate_is_recognised_by_its_tree(harness, monkeypatch, same_tree):
+    """Коммит без правок поставки меняет sha, но не дерево; та же версия с другим деревом — не кандидат."""
+    tree = dg.pinned_identity()["tree"] if same_tree else {"x": "other"}
+    host, live = _fleet(monkeypatch, harness, trees={"d" * 40: tree})
+    live["claude"].update(version="9.9.9", sha="d" * 40)
+    assert dg.main([]) == 0
+    assert bool(host.of("claude", "cli")) is not same_tree
+
+
+@pytest.mark.parametrize("name", ["write", "replace"])
+def test_r5_failed_second_record_keeps_the_first(harness, monkeypatch, capsys, name):
+    Host(monkeypatch, harness)
+    harness.setattr(dg.gr, "mark_release_latest", _no_latest)
+    real, seen = dg.os.fsync if name == "write" else dg.os.replace, []
+
+    def second_fails(*args):
+        if name == "write" or str(args[1]).endswith("pending"):
+            seen.append(args)
+            if len(seen) == (3 if name == "write" else 2):       # снимок, pending, pending
+                raise OSError("диск полон")
+        return real(*args)
+
+    monkeypatch.setattr(dg.os, "fsync" if name == "write" else "replace", second_fails)
+    assert dg.main([]) == 4
+    record = json.loads((dg.STATE / "pending").read_text())
+    assert record["status"] == "installed" and "activation" not in record
+    assert "сведения об активации не записаны" in capsys.readouterr().err
+
+
+def test_r5_interrupted_finalization_leaves_a_record(harness, monkeypatch):
+    Host(monkeypatch, harness)
+    harness.setattr(dg.gr, "mark_release_latest", lambda _a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    try:
+        dg.main([])
+    except KeyboardInterrupt:
+        pass
+    assert json.loads((dg.STATE / "pending").read_text())["status"] == "installed"
+
+
+@pytest.fixture()
+def kimi_home(tmp_path):
+    """Установка Kimi в поддельном HOME. Меняется ровно одно — точка home, вычисляемая через
+    getpwuid; манифест, пины digest, native_hook, resolver и гейт настоящие."""
+    home = tmp_path / "home"
+    root = home / ".kimi-code/plugins/managed/gates"
+    shutil.copytree(ROOT / "plugins/gates", root, ignore=shutil.ignore_patterns("__pycache__"))
+    boot = home / ".local/lib/claude-gates"
+    boot.mkdir(parents=True)
+    expr, here = "pwd.getpwuid(os.getuid()).pw_dir", json.dumps(str(home))
+    pin = lambda text: hashlib.sha256(text.encode()).hexdigest()
+    resolver_path = root / "templates/githooks/kimi_install.py"
+    resolver = resolver_path.read_text()
+    old_boot, old_native = pin(resolver), pin((root / "scripts/native_hook.py").read_text())
+    resolver = resolver.replace(f"Path({expr})", f"Path({here})").replace(
+        expr, here.replace('"', '\\"'))
+    native = (root / "scripts/native_hook.py").read_text().replace(expr, here).replace(
+        old_boot, pin(resolver))
+    manifest_path = root / ".kimi-plugin/plugin.json"
+    manifest = json.loads(manifest_path.read_text())
+    for hook in manifest["hooks"]:
+        hook["command"] = hook["command"].replace(expr, here).replace(old_native, pin(native))
+    manifest_path.write_text(json.dumps(manifest))
+    (root / "scripts/native_hook.py").write_text(native)
+    resolver_path.write_text(resolver)
+    (boot / "kimi_install.py").write_text(resolver)
+    (boot / "native_hook.py").write_text(native)
+    (home / ".kimi-code/plugins/installed.json").write_text(json.dumps({"version": 1, "plugins": [
+        {"id": "gates", "root": str(root), "enabled": True, "state": "ok"}]}))
+    for path in (home, *home.rglob("*")):
+        path.chmod(path.stat().st_mode & ~0o022)
+    return home
+
+
+@pytest.mark.xfail(strict=True, reason="хук Kimi сломан: docs/2026-12-30-kimi-hook-payload-design.md; "
+                                       "исправление обязано вернуть kimi в deploy-hosts.yaml")
+def test_kimi_smoke_passes_on_a_healthy_chain(kimi_home):
+    assert dv.smoke_kimi_hook(kimi_home / ".kimi-code/plugins/managed/gates") is None
+
+
+def test_kimi_smoke_refuses_to_certify_the_current_broken_hook(kimi_home):
+    assert "docs/x.md: rc=2" in dv.smoke_kimi_hook(kimi_home / ".kimi-code/plugins/managed/gates")
+
+
+@pytest.mark.parametrize("damage", ["no-bootstrap", "tampered-hook", "tampered-resolver", "disabled",
+                                    "no-op-hook", "no-hook"])
+def test_kimi_smoke_catches_a_broken_native_chain(kimi_home, damage):
+    root = kimi_home / ".kimi-code/plugins/managed/gates"
+    boot = kimi_home / ".local/lib/claude-gates"
+    manifest = root / ".kimi-plugin/plugin.json"
+    if damage == "no-bootstrap":
+        shutil.rmtree(boot)
+    elif damage == "tampered-hook":
+        (boot / "native_hook.py").write_text("raise SystemExit(0)\n")
+    elif damage == "tampered-resolver":
+        (boot / "kimi_install.py").write_text("raise SystemExit(0)\n")
+    elif damage == "disabled":
+        registry = kimi_home / ".kimi-code/plugins/installed.json"
+        registry.write_text(registry.read_text().replace("true", "false"))
+    else:
+        data = json.loads(manifest.read_text())
+        if damage == "no-op-hook":
+            data["hooks"][0]["command"] = "/usr/bin/true codex_review_gate.py gate-edit"
+        else:
+            data["hooks"] = data["hooks"][1:]
+        manifest.write_text(json.dumps(data))
+    why = dv.smoke_kimi_hook(root)
+    assert why and ("app/x.py" if damage == "no-op-hook" else
+                    "0 хуков" if damage == "no-hook" else "docs/x.md") in why
+
+
+@pytest.mark.parametrize("channel,enabled,runs", [("kimi", True, 1), ("kimi", False, 0), ("claude", True, 0)])
+def test_kimi_smoke_runs_only_for_an_enabled_kimi(install, monkeypatch, channel, enabled, runs):
+    ran = []
+    monkeypatch.setattr(dv, "SMOKES", ())
+    monkeypatch.setattr(dv, "KIMI_SMOKES", (lambda _root: ran.append(1) or "сломан",))
+    monkeypatch.setattr(dv, "installed", lambda _ch: {
+        "state": "installed", "version": "1", "path": str(install), "enabled": enabled,
+        "commandCount": 5, "hookCount": 3})
+    report = dv.cmd_verify(json.dumps({"channels": {channel: {"version": "1", "checks": ["smoke"]}}}))
+    assert len(ran) == runs and report["ok"] is (runs == 0)

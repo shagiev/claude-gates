@@ -19,6 +19,7 @@ import re
 import os
 import pathlib
 import pwd
+import shlex
 import shutil
 import stat
 import subprocess
@@ -626,7 +627,41 @@ def smoke_gate_blocks(install_root):
         shutil.rmtree(base, ignore_errors=True)
 
 
+def smoke_kimi_hook(install_root):
+    """НАСТОЯЩИЙ хук Kimi: команда из установленного манифеста, реальные HOME, native_hook и
+    resolver. Остальные smoke идут через синтетическую установку Claude, и сломанная цепочка Kimi
+    осталась бы невидимой. Сломанная цепочка блокирует всё, поэтому пропуск docs доказывает её
+    целость, а отказ на коде — работу гейта."""
+    install_root = pathlib.Path(install_root)
+    hooks = json.loads((install_root / ".kimi-plugin/plugin.json").read_text())["hooks"]
+    commands = [(shlex.split(hook["command"]), hook["timeout"]) for hook in hooks
+                if hook["event"] == "PreToolUse" and hook["command"].endswith(" gate-edit")]
+    if len(commands) != 1:
+        return f"в манифесте {len(commands)} хуков gate-edit вместо одного"
+    base, repo = _scratch_repo({"app/x.py": "x = 1\n", "docs/x.md": "x\n",     # JSON: у системного python3 нет PyYAML
+                                ".codex-gate.yaml": '{"code_paths":{"prefixes":["app/"]}}\n'})
+    state_before = os.path.isdir(_gate_state_of(install_root / "scripts", repo) or os.devnull)
+    try:
+        for path, want in (("docs/x.md", 0), ("app/x.py", 2)):
+            payload = {"session_id": "deploy-smoke", "cwd": str(repo), "tool_name": "Edit",
+                       "hook_event_name": "PreToolUse",
+                       "tool_input": {"file_path": str(repo / path)}}
+            # Таймаут из манифеста: после него Kimi действие РАЗРЕШАЕТ, поздний отказ — не отказ
+            command, timeout = commands[0]
+            r = subprocess.run(command, input=json.dumps(payload), cwd=repo,
+                               capture_output=True, text=True, env=E, timeout=timeout)
+            if r.returncode != want:
+                return (f"хук Kimi на {path}: rc={r.returncode}, ожидался {want}. "
+                        f"{(r.stderr or r.stdout).strip()[:160]} Если сломан "
+                        "~/.local/lib/claude-gates, восстанови его через /gates:gates-init")
+        return None
+    finally:
+        _drop_gate_state(install_root / "scripts", repo, state_before)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 SMOKES = (smoke_compute_tree, smoke_gate_blocks)
+KIMI_SMOKES = (smoke_kimi_hook,)
 
 
 # ── подкоманды ─────────────────────────────────────────────────────────────────────────────
@@ -817,7 +852,9 @@ def cmd_verify(spec):
         # Расхождение уже зафиксировано — smoke проверял бы заведомо не ту версию, которую
         # деплоят, и стоил бы ~3 с на канал ради информации, которой в отчёте уже нет места.
         if "smoke" in checks and not any(p["channel"] == ch for p in report["problems"]):
-            for smoke in SMOKES:
+            # Выключенный Kimi хуков не исполняет: resolver отвергает его по построению
+            native = KIMI_SMOKES if ch == "kimi" and info.get("enabled") is True else ()
+            for smoke in (*SMOKES, *native):
                 try:
                     why = smoke(root)
                 except Exception as exc:                # noqa: BLE001 — отчёт вместо трассы

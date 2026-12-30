@@ -15,7 +15,9 @@
 #   3. запись ниже и обычный PR. Выкатить только часть флота: GATES_HOSTS="local" make deploy.
 #
 #   - id: my-server                      # ssh-алиас
-#     channels: [claude, codex, kimi]
+#     channels: [claude, codex]
 hosts:
+  # kimi временно не выкатывается: его хук блокирует любую правку, и `smoke_kimi_hook` такой канал не
+  # пропустит. Вернуть вместе с исправлением: docs/2026-12-30-kimi-hook-payload-design.md
   - id: local
-    channels: [claude, codex, kimi]
+    channels: [claude, codex]

@@ -338,26 +338,50 @@ def _spec(channels, versions, sha, tree, checks, zip_sha256=None) -> str:
 
 
 # ── шаги ───────────────────────────────────────────────────────────────────────────────────
-def _write_snapshot(snap: dict):
-    """Атомарно: обрезанный снимок — потерянная цель отката."""
+def _write_state(name: str, record: dict):
+    """Атомарно: обрезанный снимок — потерянная цель отката, обрезанный `pending` — потерянный флот."""
     STATE.mkdir(parents=True, exist_ok=True)
-    path = STATE / f"{snap['host']}-{snap['ts'].replace(':', '')}.json"
+    path = STATE / name
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w") as fh:
-        fh.write(json.dumps(snap, ensure_ascii=False, indent=2))
+        fh.write(json.dumps(record, ensure_ascii=False, indent=2))
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _write_snapshot(snap: dict):
+    _write_state(f"{snap['host']}-{snap['ts'].replace(':', '')}.json", snap)
+
+
+#: Адрес, без которого `cmd_restore` отвечает `no-target`: спрашивать его ПОСЛЕ мутации поздно.
+_RESTORE_ADDRESS = {("claude", "installed"): "registry", ("claude", "absent"): "registry",
+                    ("codex", "installed"): "toplevel", ("codex", "absent"): "codex_home",
+                    ("kimi", "installed"): "kimi_home", ("kimi", "absent"): "kimi_home"}
+
+
+def _snapshot_ok(ch: str, info) -> bool:
+    if not isinstance(info, dict):
+        return False
+    if info.get("state") == "undetermined":
+        return True                              # отказ с причиной даст check_rollback_target
+    address = info.get(_RESTORE_ADDRESS.get((ch, info.get("state")), ""))
+    return isinstance(address, str) and bool(address)
 
 
 def snapshot(host: str, channels: "list[str]") -> dict:
     """Снапшот ВСЕХ объявленных каналов одним вызовом: деплой мутирует все, и восстановление
     одного оставило бы смешанное состояние."""
     got = agent(host, "installed", ",".join(channels))
-    if "error" in got:
+    if isinstance(got, dict) and "error" in got:
         raise DeployAbort(f"{host}: снапшот не снят — {got['error']}. Недостижимый хост НЕ "
                           "считается первой установкой: деплой без цели отката запрещён")
-    return {"host": host, "ts": _now(), "channels": got["channels"]}
+    # Канал, которого нет в ответе, обновился бы без цели отката (§13 R4)
+    infos = got.get("channels") if isinstance(got, dict) else None
+    if not isinstance(infos, dict) or set(infos) != set(channels) \
+            or not all(_snapshot_ok(ch, info) for ch, info in infos.items()):
+        raise DeployAbort(_schema_error(host, "снапшот"))
+    return {"host": host, "ts": _now(), "channels": infos}
 
 
 def _report_ok(rep, expected: dict) -> bool:
@@ -544,17 +568,23 @@ def _rollback_scope(snap: dict, touched: set, channels: list) -> dict:
 
 
 def _channels_to_update(host: dict, snap: dict, ver: dict, tree: dict, artifact: dict) -> list:
-    """Kimi версии кандидата не переустанавливается: его цель отката — тот же URL, и отвергнутый
-    релиз ушёл бы в draft вместе с ней (§13 C4). Preflight его уже доказал."""
-    kimi = snap["channels"].get("kimi") or {}
-    if kimi.get("state") != "installed" or kimi.get("version") != ver["kimi"]:
-        return host["channels"]
+    """Канал, где уже стоит кандидат, не обновляется: повтор деплоя записал бы сам кандидат как цель
+    отката (§13 R5), а у Kimi она к тому же ушла бы в draft (§13 C4). Preflight его уже доказал."""
+    def current(ch):
+        info = snap["channels"].get(ch) or {}
+        return info.get("state") == "installed" and info.get("version") == ver[ch]
+
+    channels = [ch for ch in host["channels"] if ch == "kimi" or not (
+        current(ch) and expected_tree(snap["channels"][ch]["sha"]) == tree)]
+    if not current("kimi"):
+        return channels
+    kimi = snap["channels"]["kimi"]
     if (kimi.get("source") != artifact["url"] or kimi.get("tree") != tree
             or kimi.get("zip_sha256") != artifact["zip_sha256"] or kimi.get("enabled") is not True):
         raise DeployAbort(f"{host['id']}/kimi: стоит та же версия {ver['kimi']}, но не этот релиз "
                           "либо выключена — откатывать было бы некуда. Подними версию или исправь "
                           "установку вручную")
-    return [ch for ch in host["channels"] if ch != "kimi"]
+    return [ch for ch in channels if ch != "kimi"]
 
 
 def rollback(host: str, snap: dict) -> "list[str]":
@@ -694,13 +724,12 @@ def activation(inventory: dict, hosts, expected_version=None) -> dict:
 
 
 def write_pending(status: str, pin: dict, hosts, activation_report=None):
-    STATE.mkdir(parents=True, exist_ok=True)
     record = {"status": status, "sha": pin["sha"], "version": pin["version"],
               "hosts": [host["id"] for host in hosts], "ts": _now()}
     if activation_report is not None:
         record["activation"] = "complete" if activation_report.get("complete") else "pending"
         record["activation_detail"] = activation_report
-    (STATE / "pending").write_text(json.dumps(record, ensure_ascii=False, indent=2))
+    _write_state("pending", record)
 
 
 def _take_lock(sha: str):
@@ -818,6 +847,8 @@ def main(argv=None) -> int:
                 tag = "канарейка" if i == 0 else f"хост {i + 1}/{len(hosts)}"
                 print(f"[deploy] {tag}: {h['id']} ({', '.join(h['channels'])})")
                 if channels:          # нечего обновлять — прежняя цель restore остаётся последней
+                    snap = {**snap, "channels": {ch: info for ch, info in snap["channels"].items()
+                                                 if ch in channels}}
                     _write_snapshot(snap)        # перед СВОИМ update: preflight цель не вытесняет
                     cohort.append((h, snap, set(), channels))
                     why = update(h["id"], channels, ver, tree, artifact["zip_sha256"], cohort[-1][2])
@@ -836,6 +867,10 @@ def main(argv=None) -> int:
                       "блокирует и пропускает как должен"
                       + (f"   (коммит установки иной: {', '.join(drift)} — поставка та же)"
                          if drift else ""))
+            # До любого следующего шага: сбой финализации не должен оставить флот без записи (§13 R5).
+            # Остановка сразу ПОСЛЕ записи увела бы в откат, а запись утверждала бы «установлено».
+            _on_stop(signal.SIG_IGN)
+            write_pending("partial-installed" if omitted else "installed", pin, hosts)
         except BaseException as exc:             # noqa: BLE001 — мимо отката не выходит ничто
             _on_stop(signal.SIG_IGN)
             abort = exc if isinstance(exc, DeployAbort) else DeployAbort(_exc_text(exc))
@@ -868,21 +903,30 @@ def main(argv=None) -> int:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
         if omitted:
-            write_pending("partial-installed", pin, hosts)
             print(f"[deploy] ⚠️ ЧАСТИЧНО: пропущены {', '.join(omitted)} — `stable` НЕ пишется, "
                   "флот не сертифицирован", file=sys.stderr)
             return 3
-        gr.mark_release_latest(artifact)
+        promoted = True
+        try:
+            gr.mark_release_latest(artifact)
+        except gr.ReleaseError as exc:
+            promoted = False
+            print(f"[deploy] ⚠️ флот установлен и проверен, но release не стал latest: {exc}. "
+                  "Повтори make deploy", file=sys.stderr)
         activation_report = activation(sessions, hosts, ver["kimi"])
-        if not activation_report.get("complete"):
-            write_pending("installed", pin, hosts, activation_report)
-            print("[deploy] ⚠️ установлено, но активные сессии не доказаны. Kimi: /reload или /new; "
-                  "Claude Code/Codex: restart. stable НЕ записан", file=sys.stderr)
+        if not promoted or not activation_report.get("complete"):
+            try:
+                write_pending("installed", pin, hosts, activation_report)
+            except OSError as exc:               # прежняя запись цела: флот учтён (§13 R5)
+                print(f"[deploy] ⚠️ сведения об активации не записаны: {_exc_text(exc)}",
+                      file=sys.stderr)
+            if not activation_report.get("complete"):
+                print("[deploy] ⚠️ установлено, но активные сессии не доказаны. Kimi: /reload или /new; "
+                      "Claude Code/Codex: restart. stable НЕ записан", file=sys.stderr)
             return 4
-        (STATE / "stable").write_text(json.dumps(
-            {"version": ver, "sha": sha, "digest": digest, "release": artifact["url"],
-             "hosts": [h["id"] for h in hosts], "activation": "complete",
-             "ts": _now()}, ensure_ascii=False, indent=2))
+        _write_state("stable", {
+            "version": ver, "sha": sha, "digest": digest, "release": artifact["url"],
+            "hosts": [h["id"] for h in hosts], "activation": "complete", "ts": _now()})
         (STATE / "pending").unlink(missing_ok=True)
         print(f"[deploy] ✓ флот на {ver['claude']} ({sha[:12]}); release latest; stable записан")
         return 0
