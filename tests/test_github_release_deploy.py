@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import zipfile
@@ -22,6 +23,8 @@ SHA = "a" * 40
 OLD_SHA = "b" * 40
 _REAL_UPDATE = dg.update
 _REAL_VERIFY = dg.verify
+_REAL_GH = gr._gh
+_REAL_ON_HOST = dg.on_host
 REAL_SHA = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
                           capture_output=True, text=True, check=True).stdout.strip()
 REAL_VERSION = json.loads(subprocess.run(
@@ -196,7 +199,8 @@ class FakeGh:
         if args[:2] == ["release", "view"]:
             if self.release is None:
                 return subprocess.CompletedProcess(args, 1, "", "release not found")
-            payload = {"isDraft": False, "isPrerelease": True, **self.release}
+            payload = {"isDraft": False, "isPrerelease": True, "targetCommitish": SHA,
+                       **self.release}
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
         if args[:2] == ["release", "create"]:
             self.release = {"tagName": args[2], "assets": []}
@@ -204,6 +208,8 @@ class FakeGh:
         if args[:2] == ["release", "upload"]:
             self.uploads.append(args)
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "api" and "/git/ref/tags/" in args[1]:
+            return subprocess.CompletedProcess(args, 0, "refs/tags/v9.9.9\n", "")
         if args[0] == "api":
             return subprocess.CompletedProcess(args, 0, SHA + "\n", "")
         return subprocess.CompletedProcess(args, 0, "", "")
@@ -227,7 +233,7 @@ def test_r5_new_release_is_prerelease_not_latest_and_has_two_assets(tmp_path, mo
     monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs: None)
     gr.publish_release(artifact, gh=gh)
     create = next(call for call in gh.calls if call[:2] == ["release", "create"])
-    assert "--prerelease" in create and "--latest=false" in create
+    assert {"--draft", "--prerelease", "--latest=false"} <= set(create)
     assert "--target" in create and SHA in create
     assert str(tmp_path / "gates-9.9.9.zip.sha256") in create
     assert not any("--clobber" in call for call in gh.calls)
@@ -248,6 +254,8 @@ def test_r7_existing_tag_on_another_commit_is_fatal(tmp_path):
     original = gh.__call__
 
     def run(args):
+        if args[0] == "api" and "/git/ref/tags/" in args[1]:
+            return subprocess.CompletedProcess(args, 0, "refs/tags/v9.9.9\n", "")
         if args[0] == "api":
             return subprocess.CompletedProcess(args, 0, OLD_SHA + "\n", "")
         return original(args)
@@ -262,6 +270,8 @@ def test_r7_malformed_tag_target_is_fatal(tmp_path):
     original = gh.__call__
 
     def run(args):
+        if args[0] == "api" and "/git/ref/tags/" in args[1]:
+            return subprocess.CompletedProcess(args, 0, "refs/tags/v9.9.9\n", "")
         if args[0] == "api":
             return subprocess.CompletedProcess(args, 0, "not-a-sha\n", "")
         return original(args)
@@ -276,15 +286,16 @@ def test_r7_new_release_rechecks_preexisting_tag_and_drafts_mismatch(tmp_path, m
     original = gh.__call__
 
     def run(args):
+        if args[0] == "api" and "/git/ref/tags/" in args[1]:
+            return subprocess.CompletedProcess(args, 0, "refs/tags/v9.9.9\n", "")
         if args[0] == "api":
             return subprocess.CompletedProcess(args, 0, OLD_SHA + "\n", "")
         return original(args)
 
-    monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs:
-                        pytest.fail("download продолжился после tag mismatch"))
+    monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs: None)
     with pytest.raises(gr.ReleaseError, match="tag"):
         gr.publish_release(artifact, gh=run)
-    assert any(call[:2] == ["release", "edit"] and "--draft=true" in call for call in gh.calls)
+    assert not any("--draft=false" in call for call in gh.calls)      # §12 D3: не опубликован
 
 
 def test_r8_r9_missing_asset_is_added_but_conflicting_or_clobber_is_not(tmp_path, monkeypatch):
@@ -307,7 +318,8 @@ def test_r9_existing_assets_are_verified_before_missing_upload(tmp_path, monkeyp
 
     monkeypatch.setattr(gr, "download_and_verify", verify)
     gr.publish_release(artifact, gh=gh)
-    assert calls == [(True, False), (True, True)]
+    # §12 D7: старый asset, весь черновик, публичный URL
+    assert calls == [(True, False), (True, True), (True, True)]
     assert len(gh.uploads) == 1
 
 
@@ -427,7 +439,7 @@ def test_r31_local_kimi_requires_a_verified_canonical_rollback_asset(monkeypatch
     calls = []
     monkeypatch.setattr(dg, "agent", lambda h, cmd, arg: calls.append(json.loads(arg)) or
                         {"ok": False, "problems": [{"channel": "kimi", "code": "source",
-                                                    "text": "release not found"}]})
+                                                    "text": "release not found"}], "channels": {}})
     why = dg.check_rollback_target("h", {"channels": {"kimi": {
         "state": "installed", "version": "1.0.0", "source": "/local/gates",
         "tree": {"scripts/x.py": "100644 " + "0" * 40}, "enabled": True}}})
@@ -459,7 +471,7 @@ def test_r31_rollback_asset_is_checked_against_snapshot_tree_before_mutation(mon
         "tree": {"scripts/x.py": "100644 " + "0" * 40}, "enabled": True}}}
     monkeypatch.setattr(dg, "agent", lambda h, cmd, arg: calls.append((cmd, json.loads(arg))) or
                         {"ok": False, "problems": [{"channel": "kimi", "code": "source",
-                                                    "text": "digest mismatch"}]})
+                                                    "text": "digest mismatch"}], "channels": {}})
     assert dg.check_rollback_target("h", snap)
     assert calls[0][0] == "verify"
     assert calls[0][1]["channels"]["kimi"]["checks"] == ["version", "tree", "source", "enabled", "smoke"]
@@ -768,6 +780,8 @@ def test_kimi_preinstall_failure_does_not_hide_prior_channel_mutation(harness, m
     {"ok": False, "problems": [], "channels": {}},
     {"ok": False, "problems": [{"channel": "kimi", "code": "tree"}], "channels": {}},
     {"ok": True, "problems": [], "channels": None},
+    {"ok": True, "problems": [], "channels": {}},                                  # §13 R4
+    {"ok": True, "problems": [], "channels": {"kimi": {"state": "absent"}}},
 ])
 def test_malformed_verify_rolls_back_current_and_previous_hosts(harness, monkeypatch,
                                                                 capsys, report):
@@ -779,7 +793,7 @@ def test_malformed_verify_rolls_back_current_and_previous_hosts(harness, monkeyp
 
     def response(host, *args):
         if host == "canary":
-            return {"ok": True, "problems": [], "channels": {}}
+            return _live()
         return report
 
     monkeypatch.setattr(dg, "agent", response)
@@ -819,28 +833,29 @@ def test_malformed_rollback_verification_is_not_success(monkeypatch):
 def test_r22_rollback_requires_tree_enabled_and_smoke(monkeypatch):
     specs = []
     monkeypatch.setattr(dg, "agent", lambda h, cmd, arg:
-                        specs.append((cmd, json.loads(arg))) or {"ok": True, "problems": [], "channels": {}})
+                        specs.append((cmd, json.loads(arg))) or _live(source="https://other"))
     snap = {"channels": {"kimi": {
         "state": "installed", "version": "1.0.0", "source": gr.release_identity("1.0.0")["url"],
         "tree": {"x": "100644 " + "0" * 40}, "enabled": False, "zip_sha256": "d" * 64}}}
     assert dg.rollback("h", snap) == []
-    assert [cmd for cmd, _arg in specs] == ["restore", "verify"]
-    assert specs[0][1]["channel"] == "kimi"
-    verification = next(arg for cmd, arg in specs if cmd == "verify")
+    assert [cmd for cmd, _arg in specs] == ["verify", "restore", "verify"]
+    assert specs[1][1]["channel"] == "kimi"
+    verification = specs[-1][1]
     assert verification["channels"]["kimi"]["checks"] == ["version", "tree", "source", "enabled", "smoke"]
     assert verification["channels"]["kimi"]["enabled"] is False
     assert verification["channels"]["kimi"]["zip_sha256"] == "d" * 64
 
 
 def test_r36_preflight_pins_rollback_zip_digest(monkeypatch):
-    report = {"ok": True, "problems": [], "channels": {"kimi": {"zip_sha256": "d" * 64}}}
+    report = {"ok": True, "problems": [], "channels": {"kimi": {
+        "state": "installed", "zip_sha256": "d" * 64}}}
     monkeypatch.setattr(dg, "agent", lambda *args: report)
     snap = {"channels": {"kimi": {
         "state": "installed", "version": "1.0.0", "source": gr.release_identity("1.0.0")["url"],
         "tree": {"x": "100644 " + "0" * 40}, "enabled": True}}}
     assert dg.check_rollback_target("h", snap) is None
     assert snap["channels"]["kimi"]["zip_sha256"] == "d" * 64
-    report["channels"]["kimi"] = {}
+    report["channels"]["kimi"] = {"state": "installed"}
     assert "digest" in dg.check_rollback_target("h", snap)
 
 
@@ -1072,8 +1087,12 @@ def test_r38_draft_retry_uses_authenticated_asset_download(tmp_path, monkeypatch
             return subprocess.CompletedProcess(args, 0, "", "")
         return original(args)
 
-    monkeypatch.setattr(gr, "_download", lambda _url: (_ for _ in ()).throw(
-        AssertionError("draft asset requested without authentication")))
+    def public(url):
+        assert any("--draft=false" in call for call in gh.calls), "публичный URL до публикации"
+        return Path(artifact["checksum"] if url.endswith(".sha256") else artifact["zip"]).read_bytes()
+
+    monkeypatch.setattr(gr, "_download", public)
+    monkeypatch.setattr(gr, "expected_disk_tree", lambda _root: artifact["tree"])
     gr.publish_release(artifact, gh=run)
     edits = [call for call in gh.calls if call[:2] == ["release", "edit"]]
     assert len(edits) == 1
@@ -1214,3 +1233,541 @@ def test_r3_invalid_commit_timestamp_is_rejected(monkeypatch):
                         subprocess.CompletedProcess(args, 0, b"not-a-time\n", b""))
     with pytest.raises(gr.ReleaseError, match="timestamp"):
         gr._archive(SHA)
+
+
+# ═══ §12: публикуется только проверенный релиз ═══
+
+class ReleaseWorld:
+    """GitHub с состоянием: тег появляется при публикации, каждый шаг пишется в журнал."""
+
+    def __init__(self, monkeypatch, *, release=None, tag=None, tag_after=SHA, tag_error=None):
+        self.release, self.tag, self.tag_after = release, tag, tag_after
+        self.tag_error, self.log, self.bad = tag_error, [], set()
+        monkeypatch.setattr(gr, "download_and_verify", self.verify)
+
+    def verify(self, _artifact, gh=None, draft=False, **_kw):
+        step = "verify-draft" if draft else "verify-public"
+        self.log.append(step)
+        if step in self.bad:
+            raise gr.ReleaseError("bytes")
+
+    def __call__(self, args):
+        done = lambda rc=0, out="", err="": subprocess.CompletedProcess(args, rc, out, err)
+        if args[:2] == ["release", "view"]:
+            return done(out=json.dumps(self.release)) if self.release else done(1, "", "release not found")
+        if args[0] == "api":
+            if self.tag_error:
+                return done(1, "", self.tag_error)
+            if not self.tag:
+                return done(1, "", "gh: Not Found (HTTP 404)")
+            return done(out="refs/tags/v9.9.9\n" if "/git/ref/tags/" in args[1] else self.tag + "\n")
+        if args[:2] == ["release", "create"]:
+            self.log.append("create-draft" if "--draft" in args else "create-public")
+            self.release = {"tagName": "v9.9.9", "isDraft": True, "isPrerelease": True,
+                            "targetCommitish": SHA, "assets": [
+                                {"name": "gates-9.9.9.zip"}, {"name": "gates-9.9.9.zip.sha256"}]}
+        if args[:2] == ["release", "upload"]:
+            self.log.append("upload")
+        if args[:2] == ["release", "edit"]:
+            public = "--draft=false" in args
+            self.log.append("publish" if public else "draft")
+            self.release["isDraft"] = not public
+            if public:
+                self.tag = self.tag or self.tag_after
+        return done()
+
+
+def test_d_order_new_release_is_public_only_after_verification(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch)
+    gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.log == ["create-draft", "verify-draft", "publish", "verify-public"]
+
+
+def test_d1_lost_create_response_leaves_a_draft_and_retry_publishes(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch)
+
+    def lost(args):
+        out = world(args)
+        return subprocess.CompletedProcess(args, 1, "", "timeout") \
+            if args[:2] == ["release", "create"] else out
+
+    with pytest.raises(gr.ReleaseError, match="timeout"):
+        gr.publish_release(_artifact(tmp_path), gh=lost)
+    assert world.release["isDraft"] is True and "publish" not in world.log
+    gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.release["isDraft"] is False
+
+
+def test_d2_bad_draft_is_never_published(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch)
+    world.bad = {"verify-draft"}
+    with pytest.raises(gr.ReleaseError, match="bytes"):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert "publish" not in world.log
+
+
+@pytest.mark.parametrize("kw", [
+    {"release": {"tagName": "v9.9.9", "isDraft": True, "isPrerelease": True,
+                 "targetCommitish": OLD_SHA, "assets": []}},
+    {"tag": OLD_SHA},
+    {"tag_error": "gh: Bad gateway (HTTP 502)"},
+    {"tag_error": "gh: Validation Failed (HTTP 422)"},
+    {"tag_error": "dial tcp: i/o timeout"},
+])
+def test_d3_foreign_commit_or_unreadable_tag_blocks_publication(tmp_path, monkeypatch, kw):
+    world = ReleaseWorld(monkeypatch, **kw)
+    with pytest.raises(gr.ReleaseError):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert "publish" not in world.log
+
+
+def test_d4_wrong_tag_after_publication_returns_to_draft(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch, tag_after=OLD_SHA)
+    with pytest.raises(gr.ReleaseError, match="tag"):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.log[-2:] == ["publish", "draft"] and world.release["isDraft"] is True
+
+
+def test_d5_public_outage_keeps_verified_prerelease(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch)
+
+    def verify(_artifact, gh=None, draft=False, **_kw):
+        if not draft:
+            raise gr.ReleaseTransportError("network down")
+
+    monkeypatch.setattr(gr, "download_and_verify", verify)
+    with pytest.raises(gr.ReleaseTransportError):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.release["isDraft"] is False and "draft" not in world.log
+
+
+def _incomplete_public():
+    return {"tagName": "v9.9.9", "isDraft": False, "isPrerelease": True, "targetCommitish": SHA,
+            "assets": [{"name": "gates-9.9.9.zip.sha256"}]}
+
+
+def test_d7_missing_bytes_are_uploaded_only_into_a_draft(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch, release=_incomplete_public(), tag=SHA)
+    gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.log == ["draft", "verify-draft", "upload", "verify-draft", "publish", "verify-public"]
+
+
+@pytest.mark.parametrize("fails", ["edit", "upload"])
+def test_d7_lost_response_never_leaves_unverified_bytes_public(tmp_path, monkeypatch, fails):
+    world = ReleaseWorld(monkeypatch, release=_incomplete_public(), tag=SHA)
+
+    def lost(args):
+        if args[:2] == ["release", "edit"] and fails == "edit":
+            return subprocess.CompletedProcess(args, 1, "", "timeout")
+        out = world(args)
+        return subprocess.CompletedProcess(args, 1, "", "timeout") \
+            if args[:2] == ["release", fails] else out
+
+    with pytest.raises(gr.ReleaseError, match="timeout"):
+        gr.publish_release(_artifact(tmp_path), gh=lost)
+    assert "publish" not in world.log
+    assert "upload" not in world.log if fails == "edit" else world.release["isDraft"] is True
+
+
+def test_d7_retry_after_a_failed_upload_trusts_the_existing_tag(tmp_path, monkeypatch):
+    release = {**_incomplete_public(), "targetCommitish": "main"}
+    world = ReleaseWorld(monkeypatch, release=release, tag=SHA)
+    fail = lambda args: subprocess.CompletedProcess(args, 1, "", "HTTP 502") \
+        if args[:2] == ["release", "upload"] else world(args)
+    with pytest.raises(gr.ReleaseError, match="502"):
+        gr.publish_release(_artifact(tmp_path), gh=fail)
+    assert world.release["isDraft"] is True
+    gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.release["isDraft"] is False
+
+
+def test_d6_lost_publish_response_is_recovered_by_a_retry(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch)
+    seen = []
+
+    def lost(args):
+        out = world(args)
+        if "--draft=false" in args and not seen:
+            seen.append(1)
+            return subprocess.CompletedProcess(args, 1, "", "timeout")
+        return out
+
+    with pytest.raises(gr.ReleaseError, match="timeout"):
+        gr.publish_release(_artifact(tmp_path), gh=lost)
+    assert world.log.index("verify-draft") < world.log.index("publish")
+    gr.publish_release(_artifact(tmp_path), gh=lost)
+    assert world.release["isDraft"] is False and world.log[-1] == "verify-public"
+
+
+@pytest.mark.parametrize("error", [OSError("exec"), subprocess.TimeoutExpired("gh", 1)])
+def test_gh_failure_to_run_is_a_release_error(monkeypatch, error):
+    seen = {}
+
+    def run(*_a, **kw):
+        seen.update(kw)
+        raise error
+
+    monkeypatch.setattr(gr.os, "access", lambda *_a: True)
+    monkeypatch.setattr(gr.Path, "is_file", lambda _s: True)
+    monkeypatch.setattr(gr.subprocess, "run", run)
+    with pytest.raises(gr.ReleaseError, match=type(error).__name__):
+        _REAL_GH(["--version"])
+    assert seen["timeout"] > 0
+
+
+# ═══ §13: откат не трогает неизменённый Kimi ═══
+
+_OK = {"ok": True, "problems": [], "channels": {}}
+
+
+def _proof(spec):
+    """Успешный ответ настоящего агента: каждый запрошенный канал назван и в нужном состоянии."""
+    if "channels" not in spec:
+        return _OK
+    return {"ok": True, "problems": [], "channels": {
+        ch: {"state": want.get("state", "installed")} for ch, want in spec["channels"].items()}}
+
+
+_CLAUDE_SNAP = {"state": "installed", "version": "1.0.0", "sha": "o" * 40}
+
+
+class Host:
+    """Агент хоста: пишет вызовы, отвечает по заданным правилам."""
+
+    def __init__(self, monkeypatch, harness, *, hosts=("canary",), kimi_version="1.0.0"):
+        self.calls, self.snapshots, self.rules, self.version = [], [], {}, kimi_version
+        for name in ("update", "verify", "rollback"):
+            harness.setattr(dg, name, _REAL[name])
+        harness.setattr(dg, "expected_tree", lambda sha: {"x": "100644 " + "0" * 40})
+        harness.setattr(dg, "read_inventory", lambda: [
+            {"id": h, "channels": ["claude", "kimi"]} for h in hosts])
+        harness.setattr(dg, "snapshot", self.snapshot)
+        monkeypatch.setattr(dg, "agent", self.agent)
+        monkeypatch.setattr(dg, "on_host", self.cli)
+        self.drafts = []
+        harness.setattr(dg.gr, "mark_release_draft", lambda a: self.drafts.append(len(self.calls)))
+
+    def snapshot(self, host, _channels):
+        info = {**_kimi_snapshot()["channels"]["kimi"], "version": self.version,
+                "source": gr.release_identity(self.version)["url"]}
+        return {"host": host, "ts": "2026-01-01T00:00:00+00:00",
+                "channels": {"claude": dict(_CLAUDE_SNAP), "kimi": info}}
+
+    def cli(self, host, argv, *_a):
+        self.calls.append((host, "cli", "claude"))
+        rule = self.rules.get((host, "cli"))
+        if isinstance(rule, BaseException):
+            raise rule
+        return subprocess.CompletedProcess(argv, rule or 0, "", "cli failed" if rule else "")
+
+    def agent(self, host, cmd, arg):
+        spec = json.loads(arg)
+        channel = spec.get("channel") or ("+".join(spec["channels"]) if "channels" in spec else "kimi")
+        self.calls.append((host, cmd, channel))
+        rule = self.rules.get((host, cmd, channel), self.rules.get((host, cmd), _proof))
+        if callable(rule):
+            rule = rule(spec)
+        if isinstance(rule, BaseException):
+            raise rule
+        return rule
+
+    def of(self, channel, cmd=None):
+        return [c for c in self.calls if channel in c[2] and cmd in (None, c[1])]
+
+
+_REAL = {"update": _REAL_UPDATE, "verify": _REAL_VERIFY, "rollback": dg.rollback}
+
+
+def _live(version="1.0.0", source=None):
+    return {"ok": True, "problems": [], "channels": {"kimi": {
+        "state": "installed", "source": source or gr.release_identity(version)["url"]}}}
+
+
+def test_c1_kimi_is_not_contacted_when_claude_failed_first(harness, monkeypatch):
+    host = Host(monkeypatch, harness)
+    host.rules[("canary", "cli")] = 1
+    host.rules[("canary", "verify", "kimi")] = None          # даже сломанный verify не мешает
+    assert dg.main([]) == 2
+    assert host.of("kimi") == [] and host.of("claude", "restore")
+    saved = json.loads(next(dg.STATE.glob("canary-*.json")).read_text())
+    assert set(saved["channels"]) == {"claude", "kimi"}      # на диске снимок полный
+
+
+def test_c1a_rejected_before_install_is_not_rolled_back(harness, monkeypatch):
+    host = Host(monkeypatch, harness)
+    host.rules[("canary", "update")] = {"ok": False, "mutated": False, "problems": [
+        {"channel": "kimi", "code": "zip-sha256", "text": "digest"}]}
+    assert dg.main([]) == 2
+    assert [c[1] for c in host.of("kimi")] == ["update"] and host.of("claude", "restore")
+
+
+@pytest.mark.parametrize("answer", [
+    None, {"error": "timeout"}, {"ok": True}, _OK, _live(source="https://other"),
+    {"ok": False, "problems": [{"channel": "kimi", "code": "tree", "text": "x"}], "channels": {}},
+    {**_live(), "channels": {"kimi": {"state": "absent"}}}, ValueError("decode"),
+])
+def test_c2_c3_kimi_is_restored_unless_proven_unchanged(monkeypatch, answer):
+    seen = []
+
+    def agent(_h, cmd, arg):
+        seen.append(cmd)
+        if len(seen) == 1:
+            assert "source" not in json.loads(arg)["channels"]["kimi"]["checks"]   # без сети
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return _OK
+
+    monkeypatch.setattr(dg, "agent", agent)
+    dg.rollback("h", _kimi_snapshot())
+    assert "restore" in seen
+
+
+def test_c6_manual_rollback_leaves_a_matching_kimi_alone(monkeypatch):
+    seen = []
+    monkeypatch.setattr(dg, "agent", lambda _h, cmd, _a: seen.append(cmd) or _live())
+    assert dg.rollback("h", _kimi_snapshot()) == []
+    assert seen == ["verify"]
+
+
+def test_c5_absent_kimi_is_still_removed(monkeypatch):
+    seen = []
+    monkeypatch.setattr(dg, "agent", lambda _h, cmd, arg: seen.append(cmd) or _proof(json.loads(arg)))
+    assert dg.rollback("h", {"channels": {"kimi": {"state": "absent"}}}) == []
+    assert seen == ["restore", "verify"]
+
+
+@pytest.mark.parametrize("state", ["absent", "installed"])
+@pytest.mark.parametrize("channels", [
+    {}, {"claude": {"state": "installed"}}, {"kimi": None}, {"kimi": {"state": "undetermined"}}])
+def test_r4_rollback_is_not_proven_by_a_report_without_the_channel(monkeypatch, state, channels):
+    snap = _kimi_snapshot()
+    snap["channels"]["kimi"]["state"] = state
+    monkeypatch.setattr(dg, "agent", lambda *_a: {"ok": True, "problems": [], "channels": channels})
+    assert any("схема" in p for p in dg.rollback("h", snap))
+
+
+@pytest.mark.parametrize("channel", ["claude", "kimi"])
+def test_r4_preflight_is_not_proven_by_a_report_without_the_channel(monkeypatch, channel):
+    snap = {"channels": {"claude": dict(_CLAUDE_SNAP)}} if channel == "claude" else _kimi_snapshot()
+    monkeypatch.setattr(dg, "expected_tree", lambda sha: {})
+    monkeypatch.setattr(dg.g, "_trusted_git",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(dg, "agent", lambda *_a: _OK)
+    assert "схема" in dg.check_rollback_target("h", snap)
+
+
+def _same_release(host, **over):
+    """На хосте уже стоит кандидат: снимок совпадает с выкатываемым релизом."""
+    base = host.snapshot
+
+    def snapshot(h, channels):
+        snap = base(h, channels)
+        snap["channels"]["kimi"].update({"tree": {"scripts/x.py": "100644 abc"},
+                                         "zip_sha256": "0" * 64, **over})
+        return snap
+
+    return snapshot
+
+
+def test_c4_kimi_already_on_the_candidate_is_verified_but_not_reinstalled(harness, monkeypatch):
+    host = Host(monkeypatch, harness, kimi_version="9.9.9")
+    harness.setattr(dg, "snapshot", _same_release(host))
+    assert dg.main([]) == 0
+    assert host.of("claude", "cli") and not host.of("kimi", "update")
+    assert host.of("kimi", "verify")
+
+
+def test_c4_rejected_candidate_never_needs_its_own_url_for_rollback(harness, monkeypatch):
+    host = Host(monkeypatch, harness, kimi_version="9.9.9")
+    harness.setattr(dg, "snapshot", _same_release(host))
+    host.rules[("canary", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+        {"channel": "claude", "code": "tree", "text": "bad tree"}]}
+    assert dg.main([]) == 2
+    assert host.drafts and host.of("claude", "restore") and not host.of("kimi", "restore")
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_c4_nothing_to_update_keeps_the_previous_restore_target(harness, monkeypatch, capsys, ok):
+    host = Host(monkeypatch, harness, kimi_version="9.9.9")
+    harness.setattr(dg, "read_inventory", lambda: [{"id": "canary", "channels": ["kimi"]}])
+    same = _same_release(host)
+
+    def snapshot(h, channels):
+        snap = same(h, channels)
+        del snap["channels"]["claude"]
+        return snap
+
+    harness.setattr(dg, "snapshot", snapshot)
+    if not ok:
+        host.rules[("canary", "verify", "kimi")] = {"ok": False, "channels": {}, "problems": [
+            {"channel": "kimi", "code": "smoke", "text": "x"}]}
+    assert dg.main([]) == (0 if ok else 2)
+    assert {c[1] for c in host.calls} == {"verify"}
+    assert ("флот не тронут" in capsys.readouterr().err) is not ok
+    assert not list(dg.STATE.glob("canary-*.json"))
+
+
+def test_c4_untouched_canary_kimi_is_not_restored_when_the_next_host_fails(harness, monkeypatch):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"), kimi_version="9.9.9")
+    harness.setattr(dg, "snapshot", _same_release(host))
+    host.rules[("vps", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+        {"channel": "claude", "code": "tree", "text": "bad tree"}]}
+    host.rules[("canary", "verify", "kimi")] = {"error": "локальная сверка недоступна"}
+    assert dg.main([]) == 2
+    assert host.drafts and not host.of("kimi", "restore")
+    assert {c[0] for c in host.of("claude", "restore")} == {"canary", "vps"}
+
+
+@pytest.mark.parametrize("error", [OSError("no gh"), UnicodeDecodeError("utf-8", b"x", 0, 1, "bad"),
+                                   gr.ReleaseError("rc=1")])
+def test_r3_failed_draft_marking_does_not_cancel_the_rollback(harness, monkeypatch, error):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    host.rules[("vps", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+        {"channel": "claude", "code": "tree", "text": "bad tree"}]}
+
+    def boom(_artifact):
+        raise error
+
+    harness.setattr(dg.gr, "mark_release_draft", boom)
+    assert dg.main([]) == 2
+    assert {c[0] for c in host.of("claude", "restore")} == {"canary", "vps"}
+
+
+@pytest.mark.parametrize("over", [
+    {"tree": {"scripts/x.py": "100644 other"}}, {"zip_sha256": "1" * 64},
+    {"source": "/local/gates"}, {"enabled": False}])
+def test_c4_same_version_but_another_release_is_refused_before_mutation(harness, monkeypatch, over):
+    host = Host(monkeypatch, harness, kimi_version="9.9.9")
+    harness.setattr(dg, "snapshot", _same_release(host, **over))
+    assert dg.main([]) == 2
+    assert host.calls == []
+
+
+@pytest.mark.parametrize("stage", ["update", "verify"])
+def test_r1_unexpected_exception_still_rolls_back_the_cohort(harness, monkeypatch, stage):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    boom = UnicodeDecodeError("utf-8", b"x", 0, 1, "bad")
+    host.rules[("vps", "cli") if stage == "update" else ("vps", "verify")] = boom
+    assert dg.main([]) == 2
+    assert {c[0] for c in host.of("claude", "restore")} == {"canary", "vps"}
+
+
+def test_r1_undecodable_cli_output_is_replaced(tmp_path):
+    out = _REAL_ON_HOST("local", [sys.executable, "-c",
+                                  "import sys; sys.stdout.buffer.write(b'ok \\xff')"])
+    assert out.returncode == 0 and out.stdout.startswith("ok ")
+
+
+def test_r2_failed_snapshot_write_rolls_back_only_previous_hosts(harness, monkeypatch):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    real = dg.os.replace
+
+    def replace(src, dst):
+        if "vps" in str(dst):
+            raise OSError("disk full")
+        return real(src, dst)
+
+    monkeypatch.setattr(dg.os, "replace", replace)
+    assert dg.main([]) == 2
+    assert {c[0] for c in host.of("claude", "restore")} == {"canary"}
+    assert not [c for c in host.calls if c[0] == "vps"]
+    assert not list(dg.STATE.glob("vps-*.json"))
+
+
+def test_r2_aborted_preflight_does_not_replace_the_restore_target(harness, monkeypatch):
+    Host(monkeypatch, harness)
+    harness.setattr(dg, "check_rollback_target", lambda *a: "цель не доказана")
+    assert dg.main([]) == 2
+    assert not list(dg.STATE.glob("canary-*.json"))
+
+
+def test_r3_failed_restore_does_not_stop_other_channels_and_hosts(harness, monkeypatch, capsys):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    host.rules[("vps", "verify")] = {"ok": False, "channels": {}, "problems": [
+        {"channel": "claude", "code": "smoke", "text": "x"}]}
+    host.rules[("canary", "restore", "claude")] = ValueError("boom api_key=sk-ant-abcdefghijklmnopqrstuvwx")
+    assert dg.main([]) == 2
+    assert host.of("kimi", "restore") and {c[0] for c in host.of("claude", "restore")} == {"canary", "vps"}
+    err = capsys.readouterr().err
+    assert "canary/claude: restore: ValueError: boom" in err and "sk-ant-abc" not in err
+
+
+@pytest.fixture
+def stop_signals():
+    """Известные обработчики: у фонового процесса SIGINT унаследован игнорируемым."""
+    def handler(signum, _frame):
+        raise AssertionError(f"сигнал {signum} прошёл мимо драйвера")
+
+    old = {s: signal.signal(s, handler) for s in dg._STOP_SIGNALS}
+    yield handler
+    for s, prev in old.items():
+        signal.signal(s, prev)
+
+
+def test_r1_ignored_signal_stays_ignored(stop_signals):
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)                                # nohup
+    assert signal.SIGHUP not in dg._on_stop(dg._interrupt)
+    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+
+
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("where", ["update", "verify", "between", "draft", "rollback"])
+def test_r1_stop_signal_anywhere_rolls_back_the_whole_cohort(harness, monkeypatch, stop_signals,
+                                                             where, sig):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    before = [stop_signals] * len(dg._STOP_SIGNALS)
+    sent = []
+
+    def stop(*_a):
+        sent.append(sig)
+        signal.raise_signal(getattr(signal, sig))
+        return _OK
+
+    if where == "update":
+        host.rules[("vps", "update", "kimi")] = stop
+    elif where == "verify":
+        host.rules[("vps", "verify", "claude+kimi")] = stop
+    elif where == "between":                   # между хостами, при выводе прогресса
+        monkeypatch.setattr(dg, "print", lambda text, **kw:
+                            stop() if "хост 2/2" in text else None, raising=False)
+    else:
+        host.rules[("vps", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+            {"channel": "claude", "code": "tree", "text": "bad tree"}]}
+        if where == "draft":
+            harness.setattr(dg.gr, "mark_release_draft", stop)
+        else:
+            host.rules[("canary", "restore", "claude")] = stop
+    assert dg.main([]) == 2 and sent
+    mutated = {"canary"} if where == "between" else {"canary", "vps"}
+    assert {c[0] for c in host.of("claude", "restore")} == mutated
+    assert [signal.getsignal(s) for s in dg._STOP_SIGNALS] == before
+
+
+def test_r3_closed_terminal_does_not_stop_the_rollback(harness, monkeypatch):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    host.rules[("vps", "cli")] = 1
+
+    def closed(_text, **kw):
+        if kw.get("file") is sys.stderr:
+            raise BrokenPipeError
+
+    monkeypatch.setattr(dg, "print", closed, raising=False)
+    assert dg.main([]) == 2
+    assert {c[0] for c in host.of("claude", "restore")} == {"canary", "vps"}
+
+
+@pytest.mark.parametrize("crash", [SystemExit(1), ValueError("x")])
+def test_r3_crash_of_one_host_rollback_does_not_stop_the_next(harness, monkeypatch, crash):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    host.rules[("vps", "cli")] = 1
+    rolled = []
+
+    def rollback(h, _snap):
+        rolled.append(h)
+        if h == "canary":
+            raise crash
+        return []
+
+    harness.setattr(dg, "rollback", rollback)
+    assert dg.main([]) == 2 and rolled == ["canary", "vps"]

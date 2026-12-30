@@ -17,6 +17,7 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,30 @@ class DeployAbort(Exception):
         self.mutated = mutated
 
 
+#: Остановка, которую процесс может перехватить. SIGKILL — нет: см. R-DEPLOY-NO-RESUME-JOURNAL.
+_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _on_stop(action) -> dict:
+    """Реакция на остановку; уже игнорируемое (nohup) не трогаем. Возвращает прежние обработчики."""
+    return {sig: signal.signal(sig, action) for sig in _STOP_SIGNALS
+            if signal.getsignal(sig) is not signal.SIG_IGN}
+
+
+def _interrupt(signum, _frame):
+    """Первая остановка уводит в откат, следующие ему уже не мешают (§13 R1)."""
+    _on_stop(signal.SIG_IGN)
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+def _say(text: str):
+    """Вывод внутри отката: закрытый терминал не повод бросить хосты (§13 R3)."""
+    try:
+        print(text, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
 _ARTIFACT_PROBLEM_CODES = frozenset({
     "version", "sha", "tree", "post-smoke-tree", "kimi-registration", "zip-sha256",
     "source-tree", "source-archive", "smoke_compute_tree", "smoke_gate_blocks",
@@ -88,7 +113,7 @@ def on_host(host: str, argv: "list[str]", stdin: "str | None" = None):
     cmd = argv if host == "local" else ["ssh", "-o", "BatchMode=yes", *_SSH_MUX, host,
                                         " ".join(map(shlex.quote, argv))]
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, input=stdin)
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", input=stdin)
     except OSError as exc:
         # На ssh-хосте отсутствующий бинарь даёт rc=127 и обрабатывается штатно; локально он
         # бросал OSError мимо всей обработки — когорта оставалась мутированной без отката.
@@ -314,9 +339,15 @@ def _spec(channels, versions, sha, tree, checks, zip_sha256=None) -> str:
 
 # ── шаги ───────────────────────────────────────────────────────────────────────────────────
 def _write_snapshot(snap: dict):
+    """Атомарно: обрезанный снимок — потерянная цель отката."""
     STATE.mkdir(parents=True, exist_ok=True)
     path = STATE / f"{snap['host']}-{snap['ts'].replace(':', '')}.json"
-    path.write_text(json.dumps(snap, ensure_ascii=False, indent=2))
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as fh:
+        fh.write(json.dumps(snap, ensure_ascii=False, indent=2))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
 def snapshot(host: str, channels: "list[str]") -> dict:
@@ -326,9 +357,22 @@ def snapshot(host: str, channels: "list[str]") -> dict:
     if "error" in got:
         raise DeployAbort(f"{host}: снапшот не снят — {got['error']}. Недостижимый хост НЕ "
                           "считается первой установкой: деплой без цели отката запрещён")
-    snap = {"host": host, "ts": _now(), "channels": got["channels"]}
-    _write_snapshot(snap)
-    return snap
+    return {"host": host, "ts": _now(), "channels": got["channels"]}
+
+
+def _report_ok(rep, expected: dict) -> bool:
+    """Схема отчёта `verify` доказательна: успех обязан НАЗВАТЬ каждый запрошенный канал в ожидаемом
+    состоянии. Пустой `channels` при `ok=true` ничего не доказывает (§13 R4)."""
+    if not (isinstance(rep, dict) and isinstance(rep.get("ok"), bool)
+            and isinstance(rep.get("channels"), dict)
+            and _problem_list_ok(rep.get("problems"), ("channel", "code", "text"))):
+        return False
+    if not rep["ok"]:
+        return bool(rep["problems"])
+    return not rep["problems"] and all(
+        isinstance(rep["channels"].get(ch), dict)
+        and rep["channels"][ch].get("state") == want.get("state", "installed")
+        for ch, want in expected.items())
 
 
 def check_rollback_target(host: str, snap: dict) -> "str | None":
@@ -347,10 +391,12 @@ def check_rollback_target(host: str, snap: dict) -> "str | None":
     if not live:
         return None                                    # первая установка: откатывать не на что
 
-    def failed(rep):
-        if "error" in rep:
+    def failed(rep, spec):
+        if isinstance(rep, dict) and "error" in rep:
             return f"{host}: цель отката не проверена — {rep['error']}"
-        if not rep.get("ok"):
+        if not _report_ok(rep, spec["channels"]):
+            return _schema_error(host, "preflight verify")
+        if not rep["ok"]:
             return (f"{host}: цель отката НЕ работает ("
                     + "; ".join(f"{p['channel']}/{p['code']}: {p['text']}"
                                 for p in rep.get("problems", [])) + ") — деплой не начинается")
@@ -370,7 +416,7 @@ def check_rollback_target(host: str, snap: dict) -> "str | None":
             "enabled": info.get("enabled"), "migration": info.get("source") != canonical,
             "checks": ["version", "tree", "source", "enabled", "smoke"]}}}
         report = agent(host, "verify", json.dumps(spec, ensure_ascii=False))
-        why = failed(report)
+        why = failed(report, spec)
         if why:
             return why
         observed = (report.get("channels", {}).get("kimi") or {}).get("zip_sha256")
@@ -390,20 +436,24 @@ def check_rollback_target(host: str, snap: dict) -> "str | None":
                 subprocess.CompletedProcess([], 1)).returncode != 0:
             return (f"{host}/{','.join(chans)}: коммит {sha[:12]} не найден локально — "
                     "ожидаемое дерево цели отката не построить")
-        why = failed(agent(host, "verify", _spec(
-            chans, {ch: live[ch]["version"] for ch in chans}, sha, expected_tree(sha),
-            ["version", "sha", "tree", "smoke"])))
+        raw = _spec(chans, {ch: live[ch]["version"] for ch in chans}, sha, expected_tree(sha),
+                    ["version", "sha", "tree", "smoke"])
+        why = failed(agent(host, "verify", raw), json.loads(raw))
         if why:
             return why
     return None
 
 
-def update(host: str, channels: "list[str]", versions=None, tree=None, zip_sha256=None) -> "str | None":
-    host_mutated = False
+def update(host: str, channels: "list[str]", versions=None, tree=None, zip_sha256=None,
+           touched: "set | None" = None) -> "str | None":
+    """`touched` наполняется каналами, которые МОГЛИ измениться, — по нему сужается откат (§13)."""
+    touched = set() if touched is None else touched
     for ch in channels:
         if ch == "kimi":
             if not versions or not versions.get("kimi") or not tree or not zip_sha256:
                 return f"{host}/{ch}: release version/tree/digest не переданы — install запрещён"
+            already = ch in touched
+            touched.add(ch)
             out = agent(host, "update", json.dumps({
                 "version": versions["kimi"], "tree": tree, "zip_sha256": zip_sha256,
                 "source": gr.release_identity(versions["kimi"])["url"]}))
@@ -417,17 +467,17 @@ def update(host: str, channels: "list[str]", versions=None, tree=None, zip_sha25
             if not schema_ok or (out["ok"] is False and not problems):
                 raise DeployAbort(_schema_error(host, ch), mutated=True)
             if out["ok"]:
-                host_mutated = True
                 continue
             message = f"{host}/{ch}: " + "; ".join(
                 problem["text"] for problem in problems)
             artifact = any(problem.get("code") in _ARTIFACT_PROBLEM_CODES
                            for problem in problems)
-            mutated = host_mutated or (out.get("mutated") is not False)
-            raise DeployAbort(message, artifact=artifact, mutated=mutated)
+            if out.get("mutated") is False and not already:
+                touched.discard(ch)
+            raise DeployAbort(message, artifact=artifact, mutated=bool(touched))
         spec = CHANNELS[ch]
         for args in spec["update"]:
-            host_mutated = True
+            touched.add(ch)
             r = on_host(host, [spec["cli"], *args])
             if r.returncode != 0:
                 return (f"{host}/{ch}: {' '.join(args)} → rc={r.returncode} " +
@@ -453,16 +503,58 @@ def verify(host: str, channels, versions, sha, tree, zip_sha256=None) -> dict:
     if isinstance(rep, dict) and "error" in rep:
         return {"ok": False, "problems": [{"code": "agent", "channel": "-",
                                            "text": rep["error"]}], "channels": {}}
-    problems = rep.get("problems") if isinstance(rep, dict) else None
-    schema_ok = (
-        isinstance(rep, dict) and isinstance(rep.get("ok"), bool)
-        and isinstance(rep.get("channels"), dict)
-        and _problem_list_ok(problems, ("channel", "code", "text")))
-    if not schema_ok or (rep["ok"] is False and not problems):
+    if not _report_ok(rep, {ch: {} for ch in channels}):
         return {"ok": False, "problems": [{"code": "agent-schema", "channel": "-",
                                            "text": _schema_error(host, "verify")}],
                 "channels": {}}
     return rep
+
+
+def _exc_text(exc: BaseException) -> str:
+    """Исключение подпроцесса несёт его argv и вывод — печатаем только вычищенным."""
+    return g.redact_secrets(f"{type(exc).__name__}: {exc}")[:400]
+
+
+def _ask(host: str, subcmd: str, arg: str) -> dict:
+    """Агент внутри отката: исключение на одном канале не должно бросить остальные (§13 R3)."""
+    try:
+        return agent(host, subcmd, arg)
+    except Exception as exc:                          # noqa: BLE001 — становится проблемой отката
+        return {"error": f"{subcmd}: {_exc_text(exc)}"}
+
+
+def _kimi_unchanged(host: str, info: dict) -> bool:
+    """Установленный Kimi доказанно равен снимку. Без check `source`: он скачивает ZIP, и сбой
+    GitHub объявил бы исправный Kimi изменённым; сам адрес сверяется здесь."""
+    if not info.get("tree") or not info.get("source"):
+        return False
+    rep = _ask(host, "verify", json.dumps({"channels": {"kimi": {
+        "version": info.get("version"), "tree": info["tree"], "enabled": info.get("enabled"),
+        "checks": ["version", "tree", "enabled", "smoke"]}}}, ensure_ascii=False))
+    return (_report_ok(rep, {"kimi": {}}) and rep["ok"]
+            and rep["channels"]["kimi"].get("source") == info["source"])
+
+
+def _rollback_scope(snap: dict, touched: set, channels: list) -> dict:
+    """Kimi точно прежний, если исключён из обновления (`channels`) либо оно остановилось раньше
+    него, а его restore — это remove/install. Пустой `touched` сам по себе ничего не доказывает."""
+    if "kimi" in channels and (not touched or "kimi" in touched):
+        return snap
+    return {**snap, "channels": {ch: i for ch, i in snap["channels"].items() if ch != "kimi"}}
+
+
+def _channels_to_update(host: dict, snap: dict, ver: dict, tree: dict, artifact: dict) -> list:
+    """Kimi версии кандидата не переустанавливается: его цель отката — тот же URL, и отвергнутый
+    релиз ушёл бы в draft вместе с ней (§13 C4). Preflight его уже доказал."""
+    kimi = snap["channels"].get("kimi") or {}
+    if kimi.get("state") != "installed" or kimi.get("version") != ver["kimi"]:
+        return host["channels"]
+    if (kimi.get("source") != artifact["url"] or kimi.get("tree") != tree
+            or kimi.get("zip_sha256") != artifact["zip_sha256"] or kimi.get("enabled") is not True):
+        raise DeployAbort(f"{host['id']}/kimi: стоит та же версия {ver['kimi']}, но не этот релиз "
+                          "либо выключена — откатывать было бы некуда. Подними версию или исправь "
+                          "установку вручную")
+    return [ch for ch in host["channels"] if ch != "kimi"]
 
 
 def rollback(host: str, snap: dict) -> "list[str]":
@@ -471,16 +563,21 @@ def rollback(host: str, snap: dict) -> "list[str]":
 
     Временная мера — долговременный фикс это `git revert` и новый деплой."""
     problems = []
+    unchanged = set()
     for ch, info in (snap.get("channels") or {}).items():
         if (info or {}).get("state") == "undetermined":
             problems.append(f"{host}/{ch}: состояние до деплоя не определено — возвращать не на "
                             "что, требуется ручное восстановление")
             continue
+        if ch == "kimi" and (info or {}).get("state") == "installed" \
+                and _kimi_unchanged(host, info):
+            unchanged.add(ch)
+            continue
         # `absent` — ТОЖЕ цель отката: канал, установленный этим деплоем (у Codex это `plugin
         # add`), обязан быть снят. Пропуск таких каналов возвращал пустой список проблем, и
         # вызывающий печатал «откат проверен», оставив канал, которого до деплоя не было.
-        out = agent(host, "restore", json.dumps({"channel": ch, "snapshot": info},
-                                                ensure_ascii=False))
+        out = _ask(host, "restore", json.dumps({"channel": ch, "snapshot": info},
+                                               ensure_ascii=False))
         if isinstance(out, dict) and "error" in out:
             problems.append(f"{host}/{ch}: {out['error']}")
             continue
@@ -506,22 +603,18 @@ def rollback(host: str, snap: dict) -> "list[str]":
         return problems
 
     def confirm(spec):
-        rep = agent(host, "verify", json.dumps(spec, ensure_ascii=False))
+        rep = _ask(host, "verify", json.dumps(spec, ensure_ascii=False))
         if isinstance(rep, dict) and "error" in rep:
             problems.append(f"{host}: откат не подтверждён — {rep['error']}")
             return
-        verify_problems = rep.get("problems") if isinstance(rep, dict) else None
-        schema_ok = (isinstance(rep, dict) and isinstance(rep.get("ok"), bool)
-                     and isinstance(rep.get("channels"), dict)
-                     and _problem_list_ok(verify_problems, ("channel", "code", "text")))
-        if not schema_ok or (rep["ok"] is False and not verify_problems):
+        if not _report_ok(rep, spec["channels"]):
             problems.append(_schema_error(host, "rollback verify"))
         elif not rep["ok"]:
             problems.extend(f"{host}/{p['channel']}/{p['code']}: {p['text']}"
-                            for p in verify_problems)
+                            for p in rep["problems"])
 
     for ch, info in chans.items():
-        if ch != "kimi" or (info or {}).get("state") != "installed":
+        if ch != "kimi" or ch in unchanged or (info or {}).get("state") != "installed":
             continue
         confirm({"channels": {"kimi": {
             "version": info.get("version"), "source": info.get("rollback_source") or info.get("source"),
@@ -705,7 +798,10 @@ def main(argv=None) -> int:
         # отката на втором хосте уходил через `fail()` мимо отката: канарейка оставалась на
         # новой версии, второй хост на старой, а `stable` прошлого деплоя продолжал
         # сертифицировать флот — ровно тот version skew, ради устранения которого всё делается.
-        cohort: "list[tuple[dict, dict]]" = []
+        # Хост входит в неё ДО своей мутации и сразу с каналами, которые могли измениться:
+        # остановка в любой точке не оставляет изменённый хост неучтённым (§13 R1).
+        cohort: "list[tuple[dict, dict, set, list]]" = []
+        previous = _on_stop(_interrupt)
         try:
             prepared = []
             for h in hosts:
@@ -714,24 +810,19 @@ def main(argv=None) -> int:
                 why = check_rollback_target(h["id"], snap)
                 if why:
                     raise DeployAbort(why)
-                _write_snapshot(snap)
-                prepared.append((h, snap))
+                prepared.append((h, snap, _channels_to_update(h, snap, ver, tree, artifact)))
             # Ни один хост не мутируется, пока snapshots и rollback targets не доказаны для
             # всей выбранной когорты. Сертификация снимается ДО первой мутации.
             (STATE / "stable").unlink(missing_ok=True)
-            for i, (h, snap) in enumerate(prepared):
+            for i, (h, snap, channels) in enumerate(prepared):
                 tag = "канарейка" if i == 0 else f"хост {i + 1}/{len(hosts)}"
                 print(f"[deploy] {tag}: {h['id']} ({', '.join(h['channels'])})")
-                try:
-                    why = update(h["id"], h["channels"], ver, tree, artifact["zip_sha256"])
-                except DeployAbort as abort:
-                    if abort.mutated:
-                        cohort.append((h, snap))
-                    raise
-                if why:
-                    cohort.append((h, snap))
-                    raise DeployAbort(why)
-                cohort.append((h, snap))
+                if channels:          # нечего обновлять — прежняя цель restore остаётся последней
+                    _write_snapshot(snap)        # перед СВОИМ update: preflight цель не вытесняет
+                    cohort.append((h, snap, set(), channels))
+                    why = update(h["id"], channels, ver, tree, artifact["zip_sha256"], cohort[-1][2])
+                    if why:
+                        raise DeployAbort(why)
                 rep = verify(h["id"], h["channels"], ver, sha, tree, artifact["zip_sha256"])
                 if not rep["ok"]:
                     raise DeployAbort("; ".join(f"{h['id']}/{p['channel']}/{p['code']}: "
@@ -745,25 +836,34 @@ def main(argv=None) -> int:
                       "блокирует и пропускает как должен"
                       + (f"   (коммит установки иной: {', '.join(drift)} — поставка та же)"
                          if drift else ""))
-        except DeployAbort as abort:
-            print(f"[deploy] ✗ {abort}", file=sys.stderr)
+        except BaseException as exc:             # noqa: BLE001 — мимо отката не выходит ничто
+            _on_stop(signal.SIG_IGN)
+            abort = exc if isinstance(exc, DeployAbort) else DeployAbort(_exc_text(exc))
+            _say(f"[deploy] ✗ {abort}")
+            if not abort.mutated and cohort:
+                cohort.pop()                     # update доказал, что текущий хост не изменён
             if abort.artifact:
                 try:
                     gr.mark_release_draft(artifact)
-                except gr.ReleaseError as exc:
-                    print(f"[deploy] ⛔ release не переведён в draft: {exc}", file=sys.stderr)
+                except Exception as draft_exc:   # noqa: BLE001 — откат важнее draft (§13 R3)
+                    _say(f"[deploy] ⛔ release не переведён в draft: {_exc_text(draft_exc)}")
             if not cohort:
-                print("[deploy] мутаций не было — флот не тронут", file=sys.stderr)
-                return 2
-            for prev_h, prev_snap in cohort:
-                errs = rollback(prev_h["id"], prev_snap)
+                _say("[deploy] мутаций не было — флот не тронут")
+            for prev_h, snap, touched, channels in cohort:
+                try:
+                    errs = rollback(prev_h["id"], _rollback_scope(snap, touched, channels))
+                except (Exception, SystemExit) as host_exc:   # noqa: BLE001 — остальные хосты ждут
+                    errs = [f"{prev_h['id']}: {_exc_text(host_exc)}"]
                 if errs:
-                    print(f"[deploy] ⛔ ОТКАТ НЕ УДАЛСЯ: {'; '.join(errs)}\n"
-                          f"  снапшоты: {STATE}\n"
-                          f"  вручную: make gates-restore HOST={prev_h['id']}", file=sys.stderr)
+                    _say(f"[deploy] ⛔ ОТКАТ НЕ УДАЛСЯ: {'; '.join(errs)}\n"
+                         f"  снапшоты: {STATE}\n"
+                         f"  вручную: make gates-restore HOST={prev_h['id']}")
                 else:
-                    print(f"[deploy] откат {prev_h['id']}: проверен", file=sys.stderr)
+                    _say(f"[deploy] откат {prev_h['id']}: проверен")
             return 2
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
         if omitted:
             write_pending("partial-installed", pin, hosts)
             print(f"[deploy] ⚠️ ЧАСТИЧНО: пропущены {', '.join(omitted)} — `stable` НЕ пишется, "
