@@ -919,13 +919,11 @@ def test_run_gate_scaffold_errors_abort_before_gate(install, tmp_path, monkeypat
     def fail(*args, **kwargs):
         raise OSError(f"сбой {operation}")
 
-    if operation in ("mkdir", "lstat"):
-        monkeypatch.setattr(Path, operation, fail)
-    else:
-        monkeypatch.setattr(dv.os, operation, fail)
-
-    with pytest.raises(OSError, match=f"сбой {operation}"):
-        dv._run_gate(install, repo, "ladder_gate.py", "check-precommit")
+    # Подмена снимается ДО конца теста: перехват вывода pytest на Python 3.15 сам зовёт os.fstat.
+    with monkeypatch.context() as patched:
+        patched.setattr(Path if operation in ("mkdir", "lstat") else dv.os, operation, fail)
+        with pytest.raises(OSError, match=f"сбой {operation}"):
+            dv._run_gate(install, repo, "ladder_gate.py", "check-precommit")
     assert not calls
 
 

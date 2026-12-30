@@ -139,7 +139,8 @@ bytecode автоматически. Для явной очистки тольк
 → make deploy                       # check-reviewed: ladder → empirical → Codex
 ```
 
-Между раундами деплой-ревью: `findings` / `adjudicate <Fid> <status> "<причина>"`.
+Между раундами деплой-ревью: `findings` / `adjudicate <Fid> <status> "<причина>"`. Предел прогонов
+(`convergence.hard_cap`) проверяется до запуска; ещё один — `rounds-extend --operator-confirmed "<причина>"`.
 
 ## Стоп-политика цикла ревью (кратко)
 

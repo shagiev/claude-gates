@@ -134,16 +134,25 @@ def test_rounds_state_survives_corruption(repo):
 
 # ── Находки код-ревью 11.08.2026 (взяты ДЕШЁВЫЕ правки) ─────────────────────────────────
 
-def test_design_artifacts_are_outside_the_budget(repo):
-    """Обещание «critical/high дизайн-ревью вне бюджета» было неисполнимым: находки дизайна
-    нигде не сохраняются, значит `residuals-accept` их не проверит. Дешёвая правка —
-    вывести дизайн из-под механизма ЦЕЛИКОМ, пока нет структурного ledger'а."""
+def test_design_has_its_own_budget_independent_of_tier(repo):
+    """Дизайн был вне бюджета целиком, и правило «один раунд» дало в среднем девять (замер
+    23.12.2026). Теперь: полный раунд и проверка правок; ярус кода на это не влияет."""
     _tier(repo, "convenience")
-    key = "design:docs/plan.md"
-    for _ in range(5):
-        assert g.review_round_check(key)[2] == "", "дизайн попал под бюджет"
+    key = "design:docs/plan.md:abc"
+    for _ in range(g.DESIGN_REVIEW_ROUNDS):
+        assert g.review_round_check(key)[2] == ""
         g.review_round_record(key)
+    assert "--extra-round" in g.review_round_check(key)[2]
     assert g.is_design_artifact(key) and not g.is_design_artifact("range:a:b")
+
+
+def test_design_residuals_cannot_be_accepted(repo):
+    """Иначе `residuals-accept` обнулял бы счётчик в обход причины `--extra-round`."""
+    key = "design:docs/plan.md:abc"
+    for _ in range(g.DESIGN_REVIEW_ROUNDS):
+        g.review_round_record(key)
+    assert g.main(["residuals-accept", key, "--operator-confirmed", "причина"]) == 2
+    assert g.review_round_check(key)[2]
 
 
 def test_artifact_key_is_canonical_across_flag_order(repo):
@@ -186,7 +195,8 @@ def test_design_is_declared_by_flag_not_guessed_from_text(repo):
     assert not g.is_design_artifact(g._review_artifact_key(skill_like))
 
     declared = ["--design-file", "docs/plan.md", "--base", "abc", "--scope", "branch", "фокус"]
-    assert g._review_artifact_key(declared) == "design:docs/plan.md"
+    assert g._review_artifact_key(declared) == \
+        f"design:docs/plan.md:{g._budget_base_id('HEAD')}"
     assert g.is_design_artifact(g._review_artifact_key(declared))
 
 

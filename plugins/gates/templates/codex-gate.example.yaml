@@ -32,7 +32,8 @@ ladder:
   epoch_sha: ""
 
 convergence:
-  # Хард-кап раундов Codex-ревью до carry-over/эскалации (протокол сходимости Фазы 1.6).
+  # Предел прогонов панели на серию: раунды + отказы второго ревьюера. Проверяется ДО запуска;
+  # дальше — `codex_review_gate.py rounds-extend --operator-confirmed "причина"`.
   hard_cap: 8
 
 empirical:
