@@ -48,7 +48,7 @@ def harness(monkeypatch, tmp_path):
     monkeypatch.setattr(dg, "check_review_evidence", lambda sha: None)
     monkeypatch.setattr(dg, "build_and_publish", lambda pin: {
         **dg.gr.release_identity("9.9.9"), "sha": pin["sha"], "tree": pin["tree"],
-        "zip_sha256": "0" * 64})
+        "zip_sha256": "0" * 64, "first_publication": True})
     monkeypatch.setattr(dg.gr, "mark_release_latest", lambda artifact: None)
     monkeypatch.setattr(dg.gr, "mark_release_draft", lambda artifact: None)
     monkeypatch.setattr(dg, "session_inventory", lambda hosts: {
@@ -998,7 +998,7 @@ def test_rollback_target_is_proven_before_mutation(monkeypatch):
     monkeypatch.setattr(dg, "expected_tree", lambda sha: {"scripts/x.py": "100644 " + "0" * 40})
     monkeypatch.setattr(dg, "agent", lambda h, c, a: calls.append(json.loads(a)) or
                         {"ok": False, "problems": [{"code": "smoke_gate_blocks",
-                                                    "channel": "claude", "text": "не блокирует"}]})
+                                                    "channel": "claude", "text": "не блокирует"}], "channels": {}})
     why = dg.check_rollback_target("h", snap)
     assert why and "цель отката НЕ работает" in why
     assert calls[0]["channels"]["claude"]["checks"] == ["version", "sha", "tree", "smoke"]
@@ -1037,7 +1037,8 @@ def test_rollback_restores_every_snapshotted_channel(monkeypatch):
             restored.append(spec["channel"])
             return {"ok": True, "problems": []}
         verified.append(sorted(spec["channels"]))
-        return {"ok": True, "problems": [], "channels": {}}
+        return {"ok": True, "problems": [], "channels": {
+            ch: {"state": "installed"} for ch in spec["channels"]}}
 
     monkeypatch.setattr(dg, "agent", fake_agent)
     monkeypatch.setattr(dg, "expected_tree", lambda sha: {})

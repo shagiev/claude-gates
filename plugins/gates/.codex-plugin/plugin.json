@@ -1,6 +1,6 @@
 {
   "name": "gates",
-  "version": "0.13.0+codex.20261223",
+  "version": "0.13.1+codex.20261230",
   "description": "Cross-host review gates preview for Claude Code and Codex.",
   "author": {
     "name": "Ленар"

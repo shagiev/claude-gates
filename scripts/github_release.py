@@ -172,12 +172,20 @@ def _gh_env():
             if name in os.environ}
 
 
+#: Зависший gh держал бы изменённые хосты без отката; запас — на загрузку ZIP.
+_GH_TIMEOUT_S = 300
+
+
 def _gh(args):
     binary = next((path for path in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
                    if Path(path).is_file() and os.access(path, os.X_OK)), None)
     if binary is None:
         raise ReleaseError("GitHub CLI не найден в trusted system paths")
-    return subprocess.run([binary, *args], capture_output=True, text=True, env=_gh_env())
+    try:
+        return subprocess.run([binary, *args], capture_output=True, text=True, errors="replace",
+                              env=_gh_env(), timeout=_GH_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReleaseError(f"gh {' '.join(args[:2])}: {type(exc).__name__}") from exc
 
 
 def _clean_error(result) -> str:
@@ -244,22 +252,38 @@ def download_and_verify(artifact: dict, gh=None, draft=False,
             raise ReleaseError("скачанный .sha256 не совпадает с publisher digest")
 
 
-def _require_tag_target(artifact: dict, tag: str, gh) -> None:
-    target = _run_gh(gh, ["api", f"repos/{REPOSITORY}/commits/{tag}", "--jq", ".sha"])
+def _require_tag_target(artifact: dict, tag: str, gh, *, may_be_absent=False) -> bool:
+    """True — тег есть и указывает на закреплённый commit; False — тега доказанно нет."""
+    ref = gh(["api", f"repos/{REPOSITORY}/git/ref/tags/{tag}", "--jq", ".ref"])
+    if ref.returncode != 0:
+        # «Тега нет» доказывает только 404 на САМУ ссылку: `commits/<ref>` отвечает 422 и на
+        # отсутствие, и на отказ обработать запрос (§12)
+        if may_be_absent and re.search(r"\(HTTP 404\)", ref.stderr or ""):
+            return False
+        raise ReleaseError(f"tag {tag} не прочитан: rc={ref.returncode}: {_clean_error(ref)}")
+    if ref.stdout.strip() != f"refs/tags/{tag}":
+        raise ReleaseError(f"tag {tag}: GitHub вернул другую ссылку")
+    # `tags/` — не ветка с тем же именем; annotated tag GitHub разворачивает в commit сам
+    target = _run_gh(gh, ["api", f"repos/{REPOSITORY}/commits/tags/{tag}", "--jq", ".sha"])
     actual_sha = target.stdout.strip()
     if re.fullmatch(r"[0-9a-f]{40}", actual_sha, re.ASCII) is None:
         raise ReleaseError("GitHub tag target не является полным commit SHA")
     if actual_sha != artifact["sha"]:
         raise ReleaseError(f"tag {tag} указывает на {actual_sha}, ожидался {artifact['sha']}")
+    return True
 
 
 def publish_release(artifact: dict, gh=None) -> None:
+    """Публикует только проверенный черновик. Уже публичный релиз не меняет и не прячет: на его URL
+    может стоять Kimi любого хоста (§13 C4). Ставит `artifact["first_publication"]` — до этого
+    запуска релиз публичным не был; существующий тег значит, что был."""
     gh = gh or _gh
     identity = release_identity(artifact["version"])
     tag = identity["tag"]
     view = gh(["release", "view", tag, "--repo", REPOSITORY, "--json",
-               "tagName,isDraft,isPrerelease,assets"])
+               "tagName,isDraft,isPrerelease,targetCommitish,assets"])
     exists = view.returncode == 0
+    artifact["first_publication"] = False
     if not exists and "release not found" not in (view.stderr or "").lower():
         raise ReleaseError(f"Release {tag} не прочитан: {_clean_error(view)}")
     if exists:
@@ -271,7 +295,11 @@ def publish_release(artifact: dict, gh=None) -> None:
             assets = {entry["name"] for entry in release["assets"]}
         except (ValueError, KeyError, TypeError) as exc:
             raise ReleaseError(f"схема Release {tag} не распознана: {exc}") from exc
-        _require_tag_target(artifact, tag, gh)
+        # При существующем теге GitHub игнорирует targetCommitish: сверяем его, только если тега нет
+        tagged = _require_tag_target(artifact, tag, gh, may_be_absent=release["isDraft"])
+        if not tagged and release.get("targetCommitish") != artifact["sha"]:
+            raise ReleaseError(f"черновик {tag} создан для {release.get('targetCommitish')}, "
+                               f"ожидался {artifact['sha']}")
         unexpected = assets - {identity["asset"], identity["checksum_asset"]}
         if unexpected:
             raise ReleaseError(f"Release содержит конфликтующие assets: {sorted(unexpected)}")
@@ -281,16 +309,32 @@ def publish_release(artifact: dict, gh=None) -> None:
         _run_gh(gh, ["release", "create", tag, artifact["zip"], artifact["checksum"],
                      "--repo", REPOSITORY, "--target", artifact["sha"], "--title", tag,
                      "--notes", f"Gates {artifact['version']} from reviewed commit {artifact['sha']}",
-                     "--prerelease", "--latest=false"])
+                     "--draft", "--prerelease", "--latest=false"])
+        release, missing = {"isDraft": True, "isPrerelease": True}, []
+    if not release["isDraft"]:
+        if missing:                        # §12 D7
+            raise ReleaseError(f"публичный Release {tag} неполон: нет "
+                               f"{', '.join(Path(path).name for path in missing)}. "
+                               "Нужен релиз с новой версией")
+        try:
+            download_and_verify(artifact, gh=gh, draft=False)
+        except ReleaseTransportError:
+            raise
+        except ReleaseError as exc:
+            raise ReleaseError(f"публичный Release {tag} не совпал: {exc}. "
+                               "Нужен релиз с новой версией") from exc
+        return
     try:
-        if not exists:
-            _require_tag_target(artifact, tag, gh)
-        elif missing:
-            download_and_verify(artifact, gh=gh, draft=release["isDraft"],
+        if missing:
+            download_and_verify(artifact, gh=gh, draft=True,
                                 verify_zip=identity["asset"] in assets,
                                 verify_checksum=identity["checksum_asset"] in assets)
             _run_gh(gh, ["release", "upload", tag, *missing, "--repo", REPOSITORY])
-        download_and_verify(artifact, gh=gh, draft=exists and release.get("isDraft") is True)
+        download_and_verify(artifact, gh=gh, draft=True)
+        artifact["first_publication"] = not _require_tag_target(artifact, tag, gh, may_be_absent=True)
+        _publish_prerelease(tag, gh)
+        _require_tag_target(artifact, tag, gh)
+        download_and_verify(artifact, gh=gh, draft=False)
     except ReleaseTransportError:
         raise
     except ReleaseError as exc:
@@ -299,9 +343,11 @@ def publish_release(artifact: dict, gh=None) -> None:
         except ReleaseError as draft_exc:
             raise ReleaseError(f"{exc}; release не переведён в draft: {draft_exc}") from exc
         raise
-    if exists and (release["isDraft"] or not release["isPrerelease"]):
-        _run_gh(gh, ["release", "edit", tag, "--repo", REPOSITORY,
-                     "--draft=false", "--prerelease=true", "--latest=false"])
+
+
+def _publish_prerelease(tag: str, gh) -> None:
+    _run_gh(gh, ["release", "edit", tag, "--repo", REPOSITORY,
+                 "--draft=false", "--prerelease=true", "--latest=false"])
 
 
 def mark_release_draft(artifact: dict, gh=None) -> None:
