@@ -263,7 +263,8 @@ def test_build_artifact_parses_sha256_key_with_digits(tmp_path, monkeypatch):
     assert calls == ["verify-deployable", "check-decision", "check-artifact"]
 
 
-def test_live_restore_conflict_preserves_external_change_and_journal(tmp_path, monkeypatch):
+def _live_world(tmp_path, monkeypatch):
+    """`live()` на подставном API: установка действительно меняет реестр и managed-каталог."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     home = tmp_path / "os-home/.kimi-code"
     registry = _registry(home)
@@ -290,6 +291,7 @@ def test_live_restore_conflict_preserves_external_change_and_journal(tmp_path, m
     monkeypatch.setattr(ka, "_install_reviewed_runner", lambda _repo, _plugin: None)
     candidate = {"id": "gates", "root": str(managed), "enabled": True, "state": "ok",
                  "commandCount": 5, "hookCount": 3}
+    before = registry.read_text()
 
     def api(_base, _token, method, path, body=None):
         if path == "/openapi.json":
@@ -308,11 +310,93 @@ def test_live_restore_conflict_preserves_external_change_and_journal(tmp_path, m
             if managed.exists():
                 ka.shutil.rmtree(managed)
             ka.shutil.copytree(body["source"], managed)
-            registry.write_text(json.dumps({"version": 1, "plugins": [candidate]}))
+            original = Path(body["source"]).name == ".gates-acceptance-original"
+            candidate["originalSource"] = body["source"]
+            registry.write_text(before if original else json.dumps({"version": 1, "plugins": [candidate]}))
             return candidate
+        if path == "/api/v1/plugins/gates:remove":
+            ka.shutil.rmtree(managed)
+            registry.write_text(json.dumps({"version": 1, "plugins": []}))
+            return {}
+        if path in ("/api/v1/plugins/gates:enable", "/api/v1/plugins/gates:disable"):
+            return {}
         if method == "GET" and path == "/api/v1/plugins":
             return {"plugins": [candidate]}
         raise AssertionError((method, path, body))
+
+    monkeypatch.setattr(ka, "_api", api)
+    return SimpleNamespace(home=home, registry=registry, managed=managed, journal_path=journal_path,
+                           candidate=candidate, api=api)
+
+
+@pytest.mark.parametrize("broken_from", ["before", "after"])
+def test_schema_drift_never_leaves_an_unaccepted_candidate(tmp_path, monkeypatch, broken_from):
+    """Чужая запись без id: до установки — отказ без мутации, после неё — возврат исходной установки."""
+    world = _live_world(tmp_path, monkeypatch)
+    posts = []
+
+    def api(base, token, method, path, body=None):
+        if method == "POST":
+            posts.append(path)
+        if method == "GET" and path == "/api/v1/plugins" and (broken_from == "before" or posts):
+            return {"plugins": [world.candidate, {"name": "other"}]}
+        return world.api(base, token, method, path, body)
+
+    monkeypatch.setattr(ka, "_api", api)
+    monkeypatch.setattr(ka, "_drive_acceptance", lambda *_a: pytest.fail("smoke не должен запускаться"))
+    with pytest.raises(ka.ApiSchemaError):
+        ka.live()
+    assert bool(posts) is (broken_from == "after")
+    assert [p.name for p in world.managed.iterdir()] == ["old.txt"]
+    assert ka._current_record(world.home) != world.candidate
+    assert not world.journal_path.exists()
+
+
+@pytest.mark.parametrize("source", ["/чужой/путь", None])
+def test_the_same_artifact_from_elsewhere_is_not_our_candidate(tmp_path, monkeypatch, source):
+    """Дайджест совпадает, источник нет: установка чужая, удалять её нельзя, журнал остаётся."""
+    world = _live_world(tmp_path, monkeypatch)
+    posts = []
+
+    def api(base, token, method, path, body=None):
+        if method == "POST":
+            posts.append(path)
+        out = world.api(base, token, method, path, body)
+        if method == "POST":
+            foreign = {k: v for k, v in world.candidate.items() if k != "originalSource"}
+            world.registry.write_text(json.dumps({"version": 1, "plugins": [
+                {**foreign, "originalSource": source} if source else foreign]}))
+        return out
+
+    monkeypatch.setattr(ka, "_api", api)
+    with pytest.raises(ka.RestoreConflict, match="ручной restore"):
+        ka.live()
+    assert posts == ["/api/v1/plugins"] and world.managed.is_dir() and world.journal_path.is_file()
+
+
+def test_a_parallel_install_is_never_removed_as_our_candidate(tmp_path, monkeypatch):
+    world = _live_world(tmp_path, monkeypatch)
+    posts = []
+
+    def api(base, token, method, path, body=None):
+        if method == "POST":
+            posts.append(path)
+        out = world.api(base, token, method, path, body)
+        if method == "POST":
+            (world.managed / "parallel.txt").write_text("keep")
+        return out
+
+    monkeypatch.setattr(ka, "_api", api)
+    with pytest.raises(ka.RestoreConflict, match="ручной restore"):
+        ka.live()
+    assert posts == ["/api/v1/plugins"] and world.journal_path.is_file()
+    assert (world.managed / "parallel.txt").read_text() == "keep"
+
+
+def test_live_restore_conflict_preserves_external_change_and_journal(tmp_path, monkeypatch):
+    world = _live_world(tmp_path, monkeypatch)
+    candidate, registry = world.candidate, world.registry
+    managed, journal_path = world.managed, world.journal_path
 
     def external_change(_base, _token, _repo, _digest):
         external = {**candidate, "source": "external-update"}
@@ -320,7 +404,6 @@ def test_live_restore_conflict_preserves_external_change_and_journal(tmp_path, m
         (managed / "external.txt").write_text("keep")
         raise RuntimeError("stop acceptance")
 
-    monkeypatch.setattr(ka, "_api", api)
     monkeypatch.setattr(ka, "_drive_acceptance", external_change)
     with pytest.raises(ka.RestoreConflict, match="изменилась вне acceptance"):
         ka.live()

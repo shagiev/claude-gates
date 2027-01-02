@@ -255,11 +255,7 @@ def _kimi_call(method: str, path: str, body=None):
 
 
 def _kimi_records():
-    payload = _kimi_call("GET", "/api/v1/plugins")
-    records = payload.get("plugins") if isinstance(payload, dict) else None
-    if not isinstance(records, list):
-        raise ka.ApiSchemaError("Kimi plugins response не содержит plugins list")
-    return records
+    return ka.plugin_records(_kimi_call("GET", "/api/v1/plugins"))
 
 
 def _managed_tree(root: pathlib.Path) -> dict:
@@ -279,8 +275,7 @@ def _installed_kimi():
     home = _kimi_home()
     managed = home / "plugins/managed/gates"
     try:
-        records = [record for record in _kimi_records()
-                   if isinstance(record, dict) and record.get("id") == "gates"]
+        records = [record for record in _kimi_records() if record["id"] == "gates"]
         if len(records) > 1:
             return _st("undetermined", kimi_home=str(home), why="несколько записей Kimi gates")
         if not records:
@@ -738,8 +733,7 @@ def _extract_release(source: str, version: str, destination: pathlib.Path, zip_s
 
 
 def _remove_kimi_if_present():
-    if any(record.get("id") == "gates" for record in _kimi_records()
-           if isinstance(record, dict)):
+    if any(record["id"] == "gates" for record in _kimi_records()):
         _kimi_call("POST", "/api/v1/plugins/gates:remove")
 
 

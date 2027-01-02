@@ -489,6 +489,24 @@ def test_r12_kimi_api_outage_is_undetermined_not_absent(monkeypatch):
     assert dv.installed("kimi")["state"] == "undetermined"
 
 
+@pytest.mark.parametrize("record", [None, "gates", {}, {"name": "gates"}, {"id": None}, {"id": ""},
+                                    {"id": ["gates"]}])
+def test_f7_an_unknown_record_shape_is_never_absent(tmp_path, monkeypatch, record):
+    """Дрейф схемы объявил бы стоящий плагин отсутствующим, и откат удалил бы его без возврата."""
+    calls = []
+    monkeypatch.setattr(dv, "_kimi_call", lambda *args: calls.append(args[0]) or {
+        "plugins": [{"id": "other"}, record]})
+    assert dv._installed_kimi()["state"] == "undetermined"
+    with pytest.raises(dv.ka.ApiSchemaError):
+        dv._remove_kimi_if_present()
+    assert set(calls) == {"GET"}
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins/installed.json").write_text(json.dumps({"plugins": [record]}))
+    for read in (dv.ka.snapshot, dv.ka._current_record):
+        with pytest.raises(dv.ka.ApiSchemaError):
+            read(tmp_path)
+
+
 def test_r12_live_plugin_envelope_has_no_managed_root(tmp_path, monkeypatch):
     home = tmp_path / ".kimi-code"
     managed = home / "plugins/managed/gates"

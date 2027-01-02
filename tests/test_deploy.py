@@ -1277,6 +1277,50 @@ def test_clean_pycache_is_limited_to_gates_roots(tmp_path):
     assert all((cache / "sentinel").read_text() == "keep" for cache in preserved)
 
 
+def test_clean_pycache_does_not_execute_the_directory_name(tmp_path):
+    base = tmp_path / "x$(touch injected)`touch injected`"
+    base.mkdir()
+    result, removed, _preserved = _exercise_clean_pycache(base, ROOT / "Makefile")
+    assert result.returncode == 0, result.stderr
+    assert all(not cache.exists() for cache in removed)
+    assert not list(tmp_path.rglob("injected"))
+
+
+def test_clean_pycache_keeps_a_neighbour_differing_by_a_trailing_newline(tmp_path):
+    neighbour = tmp_path / "work/plugins/gates/scripts/__pycache__"
+    neighbour.mkdir(parents=True)
+    here = tmp_path / "work\n"
+    cache = here / "plugins/gates/scripts/__pycache__"
+    cache.mkdir(parents=True)
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "rm").write_text(_CLEAN_RM_GUARD)
+    (stub_bin / "rm").chmod(0o755)
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "PATH": f"{stub_bin}:/usr/bin:/bin",
+           "SHELL": "/bin/sh", "GATES_TEST_CLEAN_ROOT": str(tmp_path)}
+    result = subprocess.run([shutil.which("make"), "-f", str(ROOT / "Makefile"), "clean-pycache"],
+                            cwd=here, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert neighbour.is_dir() and not cache.exists()
+
+
+@pytest.mark.parametrize("host,ok", [
+    ("vps; touch injected", True), ("`touch injected`", True), ("$(shell touch injected)", True),
+    ("", False)])
+def test_gates_restore_passes_host_as_data(tmp_path, host, ok):
+    """`PYTHON` подменён на безвредную печать argv: до настоящего драйвера тест не доходит."""
+    stub = tmp_path / "py"
+    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    stub.chmod(0o755)
+    result = subprocess.run([shutil.which("make"), "-s", "-f", str(ROOT / "Makefile"), "gates-restore",
+                             f"PYTHON={stub}", f"HOST={host}"], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, "SHELL": "/bin/sh"})
+    assert (result.returncode == 0) is ok
+    assert not (tmp_path / "injected").exists()
+    if ok:
+        assert result.stdout.splitlines()[-4:] == ["-B", "scripts/deploy_gates.py", "--restore", host]
+
+
 @pytest.mark.parametrize("component", ("parent", "root"))
 def test_clean_pycache_rejects_symlinked_root_components_before_delete(tmp_path, component):
     home = tmp_path / "home"

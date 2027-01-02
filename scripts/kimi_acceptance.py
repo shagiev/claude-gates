@@ -54,6 +54,18 @@ def directory_digest(root: Path) -> str:
     return h.hexdigest()
 
 
+def plugin_records(payload) -> list:
+    """Единственный разбор списка плагинов. Запись неизвестной формы — отказ, а не «не gates»: иначе
+    дрейф схемы объявил бы стоящий плагин отсутствующим, и откат удалил бы его."""
+    records = payload.get("plugins") if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise ApiSchemaError("Kimi plugins response не содержит plugins list")
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
+            raise ApiSchemaError("Kimi plugins response содержит запись без id — состояние неизвестно")
+    return records
+
+
 def current_gates(journal: dict):
     return journal.get("gates")
 
@@ -63,7 +75,8 @@ def snapshot(home: Path) -> dict:
     registry = home / "plugins/installed.json"
     managed = home / "plugins/managed/gates"
     data = json.loads(registry.read_text()) if registry.exists() else {"version": 1, "plugins": []}
-    records = [p for p in data.get("plugins", []) if p.get("id") == "gates"]
+    plugins = plugin_records(data)
+    records = [p for p in plugins if p["id"] == "gates"]
     if len(records) > 1:
         raise RestoreConflict("несколько записей gates — snapshot неоднозначен")
     files = {}
@@ -85,8 +98,7 @@ def snapshot(home: Path) -> dict:
     return {
         "home": home,
         "gates": records[0] if records else None,
-        "index": next((i for i, p in enumerate(data.get("plugins", []))
-                       if p.get("id") == "gates"), 0),
+        "index": next((i for i, p in enumerate(plugins) if p["id"] == "gates"), 0),
         "managed": files if managed.exists() else None,
         "managed_modes": modes,
         "managed_dirs": directories,
@@ -200,7 +212,7 @@ def load_journal(path=None) -> "dict | None":
 def _current_record(home: Path):
     registry = home / "plugins/installed.json"
     data = json.loads(registry.read_text()) if registry.exists() else {"plugins": []}
-    records = [p for p in data.get("plugins", []) if p.get("id") == "gates"]
+    records = [p for p in plugin_records(data) if p["id"] == "gates"]
     if len(records) > 1:
         raise RestoreConflict("несколько записей gates — recovery неоднозначен")
     return records[0] if records else None
@@ -745,6 +757,7 @@ def live() -> None:
             proc, base, token = _start_server(root)
             require_plugin_api(_api(base, token, "GET", "/openapi.json"))
             recover(base=base, token=token)
+            plugin_records(_api(base, token, "GET", "/api/v1/plugins"))   # схема известна ДО установки
             artifact, head, digest = build_artifact(root)
             print(f"Reviewed HEAD={head} artifact sha256={digest}")
             payload = Path(tmp) / "payload"
@@ -767,23 +780,27 @@ def live() -> None:
             journal["phase"] = "installing"
             save_journal(journal, journal_path)
             _api(base, token, "POST", "/api/v1/plugins", {"source": str(plugin)})
-            plugins = _api(base, token, "GET", "/api/v1/plugins")
-            if not isinstance(plugins, dict) or not isinstance(plugins.get("plugins"), list):
-                raise ApiSchemaError("Kimi plugins response не содержит plugins list")
-            gates = next((p for p in plugins["plugins"] if p.get("id") == "gates"), None)
+            # Кандидат фиксируется сразу: без этого любой отказ ниже не откатить через API. Но только
+            # доказанно наш: чужую параллельную установку recovery удалил бы как свою. Дайджеста мало
+            # (тот же артефакт из другого места), источник же — уникальный временный путь этого POST.
+            candidate = snapshot(home)
+            if candidate["gates"] is None:
+                raise RuntimeError("Kimi plugin установлен через API, но отсутствует в installed.json")
+            if candidate["managed_digest"] != artifact_delivery_digest:
+                raise RuntimeError("managed/gates не совпал с reviewed artifact digest")
+            source = candidate["gates"].get("originalSource")
+            if not isinstance(source, str) or os.path.realpath(source) != os.path.realpath(plugin):
+                raise RuntimeError(f"установка gates не из этой приёмки: originalSource={source!r}")
+            journal.update(phase="candidate", expected_current=candidate["gates"],
+                           expected_managed_digest=candidate["managed_digest"])
+            save_journal(journal, journal_path)
+            plugins = plugin_records(_api(base, token, "GET", "/api/v1/plugins"))
+            gates = next((p for p in plugins if p["id"] == "gates"), None)
             if not gates or not gates.get("enabled") or gates.get("state") != "ok":
                 raise RuntimeError(f"Kimi plugin не активен: {gates}")
             if gates.get("commandCount") != 5 or gates.get("hookCount") != 3:
                 raise RuntimeError(f"Kimi plugin commands/hooks не зарегистрированы: {gates}")
             _require_global_hooks(home, plugin)
-            candidate = snapshot(home)
-            if candidate["gates"] is None:
-                raise RuntimeError("Kimi plugin активен в API, но отсутствует в installed.json")
-            journal.update(phase="candidate", expected_current=candidate["gates"],
-                           expected_managed_digest=candidate["managed_digest"])
-            save_journal(journal, journal_path)
-            if candidate["managed_digest"] != artifact_delivery_digest:
-                raise RuntimeError("managed/gates не совпал с reviewed artifact digest")
             report = _drive_acceptance(base, token, repo, runner_digest)
             final = snapshot(home)
             final_version = json.loads(
