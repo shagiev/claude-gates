@@ -350,14 +350,55 @@ def _write_state(name: str, record: dict):
     os.replace(tmp, path)
 
 
-def _write_snapshot(snap: dict):
-    _write_state(f"{snap['host']}-{snap['ts'].replace(':', '')}.json", snap)
+def _write_snapshot(snap: dict) -> str:
+    name = f"{snap['host']}-{snap['ts'].replace(':', '')}.json"
+    _write_state(name, snap)
+    return name
 
 
 #: Адрес, без которого `cmd_restore` отвечает `no-target`: спрашивать его ПОСЛЕ мутации поздно.
 _RESTORE_ADDRESS = {("claude", "installed"): "registry", ("claude", "absent"): "registry",
                     ("codex", "installed"): "toplevel", ("codex", "absent"): "codex_home",
                     ("kimi", "installed"): "kimi_home", ("kimi", "absent"): "kimi_home"}
+
+
+def _restore_record(host: str) -> dict:
+    """Единственный источник цели отката: какой снимок вернёт `gates-restore` и не оборвана ли
+    выкатка. Файл снимка сам по себе ничего не значит, пока его не назвала эта запись (§13 R6).
+    Записи ещё нет — прежнее правило, последний снимок."""
+    # Имя хоста сверяется по СОДЕРЖИМОМУ: глоб `vps-*` подхватывал снапшот `vps-a`.
+    snaps = [s.name for s in sorted(STATE.glob(f"{host}-*.json"))
+             if json.loads(s.read_text()).get("host") == host]
+    path = STATE / f"{host}.target"
+    if not path.exists():
+        last = snaps[-1] if snaps else None
+        return {"snapshot": last, "unresolved": False, "previous": last}
+    try:
+        record = json.loads(path.read_text())
+        valid = (isinstance(record["unresolved"], bool)
+                 and all(record[key] is None or record[key] in snaps
+                         for key in ("snapshot", "previous")))
+    except (ValueError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        fail(f"запись {path} не читается или называет не снимок {host} — цель отката неизвестна")
+    return record
+
+
+def _set_target(host: str, snapshot_name, *, unresolved: bool, previous=None):
+    _write_state(f"{host}.target", {
+        "snapshot": snapshot_name, "unresolved": unresolved,
+        "previous": previous if unresolved else snapshot_name, "ts": _now()})
+
+
+def _resolve(host: str, snapshot_name):
+    """Исход доказан. Несброшенная отметка лишь потребует gates-restore, а исключение отсюда
+    сорвало бы откат остальных хостов."""
+    try:
+        _set_target(host, snapshot_name, unresolved=False)
+    except OSError as exc:
+        _say(f"[deploy] ⚠️ {host}: завершение не записано: {_exc_text(exc)}. Следующая выкатка "
+             f"потребует make gates-restore HOST={host}")
 
 
 def _snapshot_ok(ch: str, info) -> bool:
@@ -791,14 +832,17 @@ def main(argv=None) -> int:
         load_agent(_git_out("rev-parse", "origin/main"))
         _take_lock(f"restore:{args.restore}")
         try:
-            # Имя хоста сверяется по СОДЕРЖИМОМУ: глоб `vps-*` подхватывал снапшот `vps-a`.
-            snaps = [s for s in sorted(STATE.glob(f"{args.restore}-*.json"))
-                     if json.loads(s.read_text()).get("host") == args.restore]
-            if not snaps:
+            record = _restore_record(args.restore)
+            name = record["snapshot"]
+            if name is None:
                 fail(f"снапшотов для {args.restore} нет (каталог {STATE})")
+            # Ручной откат тоже может оборваться посередине
+            _set_target(args.restore, name, unresolved=True, previous=record["previous"])
             # Сертификация флота больше не действительна: один хост уезжает на прошлую версию.
             (STATE / "stable").unlink(missing_ok=True)
-            problems = rollback(args.restore, json.loads(snaps[-1].read_text()))
+            problems = rollback(args.restore, json.loads((STATE / name).read_text()))
+            if not problems:
+                _resolve(args.restore, record["previous"])
         finally:
             LOCK.unlink(missing_ok=True)
             _drop_mux([args.restore])
@@ -814,10 +858,22 @@ def main(argv=None) -> int:
     load_agent(sha)
     _take_lock(sha)
     try:
-        try:
-            artifact = build_and_publish(pin)
-        except gr.ReleaseError as exc:
-            fail(f"release не опубликован/не проверен: {exc}")
+        targets = {h["id"]: _restore_record(h["id"]) for h in hosts}
+        stuck = [host for host, record in targets.items() if record["unresolved"]]
+        if stuck:
+            fail(f"прошлая выкатка на {', '.join(stuck)} не завершена и не откачена. Убедись, что её "
+                 "процессы завершились, затем "
+                 + "; ".join(f"make gates-restore HOST={host}" for host in stuck)
+                 + ". Если восстановить нельзя, проверь установку вручную и удали "
+                 + ", ".join(str(STATE / f"{host}.target") for host in stuck))
+        artifact = {}
+        if any("kimi" in h["channels"] for h in hosts):
+            try:
+                artifact = build_and_publish(pin)
+            except gr.ReleaseError as exc:
+                fail(f"release не опубликован/не проверен: {exc}")
+        else:                                    # GitHub Release — канал доставки Kimi (§13 R7)
+            print("[deploy] release не публикуется: Kimi не в выкатке, проверить его негде")
         sessions = session_inventory(hosts)
         print(f"[deploy] версия {ver['claude']}, sha {sha[:12]}, дерево {len(tree)} файлов "
               f"(дайджест {digest})")
@@ -830,6 +886,7 @@ def main(argv=None) -> int:
         # Хост входит в неё ДО своей мутации и сразу с каналами, которые могли измениться:
         # остановка в любой точке не оставляет изменённый хост неучтённым (§13 R1).
         cohort: "list[tuple[dict, dict, set, list]]" = []
+        installed: "dict[str, str]" = {}
         previous = _on_stop(_interrupt)
         try:
             prepared = []
@@ -849,12 +906,16 @@ def main(argv=None) -> int:
                 if channels:          # нечего обновлять — прежняя цель restore остаётся последней
                     snap = {**snap, "channels": {ch: info for ch, info in snap["channels"].items()
                                                  if ch in channels}}
-                    _write_snapshot(snap)        # перед СВОИМ update: preflight цель не вытесняет
+                    # Перед СВОИМ update: preflight цель не вытесняет. Прежняя цель действует, пока
+                    # запись не заменена: сбой до неё ничего не меняет.
+                    name = _write_snapshot(snap)
+                    _set_target(h["id"], name, unresolved=True, previous=targets[h["id"]]["snapshot"])
+                    installed[h["id"]] = name
                     cohort.append((h, snap, set(), channels))
-                    why = update(h["id"], channels, ver, tree, artifact["zip_sha256"], cohort[-1][2])
+                    why = update(h["id"], channels, ver, tree, artifact.get("zip_sha256"), cohort[-1][2])
                     if why:
                         raise DeployAbort(why)
-                rep = verify(h["id"], h["channels"], ver, sha, tree, artifact["zip_sha256"])
+                rep = verify(h["id"], h["channels"], ver, sha, tree, artifact.get("zip_sha256"))
                 if not rep["ok"]:
                     raise DeployAbort("; ".join(f"{h['id']}/{p['channel']}/{p['code']}: "
                                                 f"{p['text']}" for p in rep["problems"]),
@@ -871,16 +932,21 @@ def main(argv=None) -> int:
             # Остановка сразу ПОСЛЕ записи увела бы в откат, а запись утверждала бы «установлено».
             _on_stop(signal.SIG_IGN)
             write_pending("partial-installed" if omitted else "installed", pin, hosts)
+            for host, name in installed.items():
+                _resolve(host, name)
         except BaseException as exc:             # noqa: BLE001 — мимо отката не выходит ничто
             _on_stop(signal.SIG_IGN)
             abort = exc if isinstance(exc, DeployAbort) else DeployAbort(_exc_text(exc))
             _say(f"[deploy] ✗ {abort}")
             if not abort.mutated and cohort:
-                cohort.pop()                     # update доказал, что текущий хост не изменён
-            if abort.artifact and not artifact.get("first_publication"):
+                unchanged = cohort.pop()[0]      # update доказал, что текущий хост не изменён
+                _resolve(unchanged["id"], targets[unchanged["id"]]["snapshot"])
+            if not (artifact and abort.artifact):
+                pass
+            elif not artifact.get("first_publication"):
                 _say("[deploy] ⚠️ release остаётся публичным: он публиковался раньше, и на его URL "
                      "может стоять Kimi. Нужен релиз с новой версией")       # §13 C4
-            elif abort.artifact:
+            else:
                 try:
                     gr.mark_release_draft(artifact)
                 except Exception as draft_exc:   # noqa: BLE001 — откат важнее draft (§13 R3)
@@ -897,6 +963,7 @@ def main(argv=None) -> int:
                          f"  снапшоты: {STATE}\n"
                          f"  вручную: make gates-restore HOST={prev_h['id']}")
                 else:
+                    _resolve(prev_h["id"], targets[prev_h["id"]]["snapshot"])
                     _say(f"[deploy] откат {prev_h['id']}: проверен")
             return 2
         finally:
@@ -908,7 +975,8 @@ def main(argv=None) -> int:
             return 3
         promoted = True
         try:
-            gr.mark_release_latest(artifact)
+            if artifact:
+                gr.mark_release_latest(artifact)
         except gr.ReleaseError as exc:
             promoted = False
             print(f"[deploy] ⚠️ флот установлен и проверен, но release не стал latest: {exc}. "
@@ -925,10 +993,11 @@ def main(argv=None) -> int:
                       "Claude Code/Codex: restart. stable НЕ записан", file=sys.stderr)
             return 4
         _write_state("stable", {
-            "version": ver, "sha": sha, "digest": digest, "release": artifact["url"],
+            "version": ver, "sha": sha, "digest": digest, "release": artifact.get("url"),
             "hosts": [h["id"] for h in hosts], "activation": "complete", "ts": _now()})
         (STATE / "pending").unlink(missing_ok=True)
-        print(f"[deploy] ✓ флот на {ver['claude']} ({sha[:12]}); release latest; stable записан")
+        print(f"[deploy] ✓ флот на {ver['claude']} ({sha[:12]}); "
+              + ("release latest; " if artifact else "") + "stable записан")
         return 0
     finally:
         LOCK.unlink(missing_ok=True)

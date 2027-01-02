@@ -358,6 +358,8 @@ def test_r10_downloaded_zip_must_match_publisher_digest(tmp_path, monkeypatch):
 
 
 def test_r10_publisher_zip_digest_reaches_every_host_verifier(harness):
+    harness.setattr(dg, "read_inventory", lambda: [
+        {"id": h, "channels": ["claude", "kimi"]} for h in ("canary", "vps")])
     calls = []
     harness.setattr(dg, "verify", lambda *args: calls.append(args) or {
         "ok": True, "problems": [], "channels": {}})
@@ -1870,11 +1872,11 @@ def _no_latest(_artifact):
 
 def test_r5_repeated_deploy_keeps_the_original_restore_target(harness, monkeypatch):
     host, _live_now = _fleet(monkeypatch, harness)
-    harness.setattr(dg.gr, "mark_release_latest", _no_latest)
+    harness.setattr(dg, "activation", lambda *_a: {"complete": False})
     assert dg.main([]) == 4
     first = len(host.of("claude", "cli"))
     assert first and dg.main([]) == 4
-    harness.setattr(dg.gr, "mark_release_latest", lambda _a: None)
+    harness.setattr(dg, "activation", lambda *_a: {"complete": True})
     assert dg.main([]) == 0
     assert len(host.of("claude", "cli")) == first and len(list(dg.STATE.glob("canary-*.json"))) == 1
     restored = []
@@ -1882,6 +1884,165 @@ def test_r5_repeated_deploy_keeps_the_original_restore_target(harness, monkeypat
     harness.setattr(dg, "rollback", lambda _h, snap: restored.append(snap) or [])
     assert dg.main(["--restore", "canary"]) == 0
     assert {i["sha"] for i in restored[0]["channels"].values()} == {"o" * 40}
+
+
+def test_r6_an_unresolved_rollout_blocks_the_next_one_until_restore(harness, monkeypatch, capsys):
+    """Claude обновлён, откат не удался: повтор потерял бы A, поэтому сначала gates-restore."""
+    host, live = _fleet(monkeypatch, harness)
+    real = dg.on_host
+
+    def broken(name, argv, *a):
+        if argv[0] == "codex":
+            raise RuntimeError("обрыв")
+        return real(name, argv, *a)
+
+    monkeypatch.setattr(dg, "on_host", broken)
+    host.rules[("canary", "restore")] = {"error": "хост недоступен"}
+    harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
+    assert dg.main([]) == 2 and live["claude"]["sha"] == "s" * 40
+    monkeypatch.setattr(dg, "on_host", real)
+    host.calls.clear()
+    with pytest.raises(SystemExit):
+        dg.main([])
+    assert host.calls == [] and "make gates-restore HOST=canary" in capsys.readouterr().err
+    assert dg.main(["--restore", "canary"]) == 1 and dg._restore_record("canary")["unresolved"]
+    host.rules.clear()
+    assert dg.main(["--restore", "canary"]) == 0
+    assert host.of("claude", "restore") and host.of("codex", "restore")
+    assert dg.main([]) == 0
+
+
+@pytest.mark.parametrize("outcome", ["installed", "rolled-back", "unchanged"])
+def test_r6_a_proven_outcome_leaves_no_mark(harness, monkeypatch, outcome):
+    host = Host(monkeypatch, harness)
+    seen = []
+    harness.setattr(dg, "_channels_to_update", lambda *_a: ["kimi"])
+
+    def update(spec):
+        seen.append(dg._restore_record("canary")["unresolved"])
+        return {"ok": False, "mutated": False, "problems": [{"code": "download", "text": "x"}]} \
+            if outcome == "unchanged" else _OK
+
+    host.rules[("canary", "update", "kimi")] = update
+    if outcome == "rolled-back":
+        host.rules[("canary", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+            {"channel": "kimi", "code": "smoke", "text": "x"}]}
+    assert dg.main([]) == (0 if outcome == "installed" else 2)
+    assert seen == [True] and not dg._restore_record("canary")["unresolved"]
+
+
+def test_r6_a_partial_manual_restore_blocks_the_next_rollout(harness, monkeypatch):
+    host, _live_now = _fleet(monkeypatch, harness)
+    harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
+    assert dg.main([]) == 0
+    host.rules[("canary", "restore", "codex")] = {"error": "обрыв"}
+    assert dg.main(["--restore", "canary"]) == 1
+    with pytest.raises(SystemExit):
+        dg.main([])
+    host.rules.clear()
+    host.calls.clear()
+    assert dg.main(["--restore", "canary"]) == 0
+    assert host.of("claude", "restore") and host.of("codex", "restore")
+
+
+_A, _B = "canary-2027.json", "canary-2026.json"
+
+
+def _record(snapshot, unresolved=True, previous=None):
+    return {"snapshot": snapshot, "unresolved": unresolved, "previous": previous}
+
+
+@pytest.mark.parametrize("record,restored,after", [
+    (_record(_B, True, _A), "B", _A), (_record(_B, False, _B), "B", _B), (None, "A", _A),
+    (_record("vps-2026.json"), None, None), (_record("../" + _B), None, None), (_record(None), None, None),
+    (_record(_B, True, "vps-2026.json"), None, None), (_record(_B, "да"), None, None), ({}, None, None),
+    ([], None, None)])
+def test_r6_restore_takes_exactly_the_recorded_snapshot(harness, record, restored, after):
+    """Часы перевели назад: снимок оборванной выкатки (B) сортируется раньше прошлого (A)."""
+    for name, host, version in ((_A, "canary", "A"), (_B, "canary", "B"), ("vps-2026.json", "vps", "C")):
+        dg._write_state(name, {"host": host, "channels": {}, "v": version})
+    if record is not None:
+        dg._write_state("canary.target", record)
+    before = (dg.STATE / "canary.target").read_text() if record is not None else None
+    got = []
+    harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
+    harness.setattr(dg, "rollback", lambda _h, snap: got.append(snap["v"]) or [])
+    if restored is None:
+        with pytest.raises(SystemExit):
+            dg.main(["--restore", "canary"])
+        assert got == [] and (dg.STATE / "canary.target").read_text() == before
+    else:
+        assert dg.main(["--restore", "canary"]) == 0 and got == [restored]
+        assert {k: v for k, v in dg._restore_record("canary").items() if k != "ts"} == _record(after, False, after)
+
+
+@pytest.mark.parametrize("failure", ["record", "update", "verify", "rollback"])
+def test_r6_a_failed_rollout_keeps_the_previous_target(harness, monkeypatch, failure):
+    """A → B удалась, B → C нет: `gates-restore` по-прежнему возвращает A, а не стоящую B."""
+    host, live = _fleet(monkeypatch, harness)
+    assert dg.main([]) == 0
+    first = dg._restore_record("canary")["snapshot"]
+    for info in live.values():                                            # хост на B, выкатываем C
+        info.update(version="5.0.0", sha="b" * 40)
+    real = dg._write_state
+    if failure == "record":
+        def write(name, record):
+            if name.endswith(".target"):
+                raise OSError("диск полон")
+            real(name, record)
+        harness.setattr(dg, "_write_state", write)
+    elif failure == "update":
+        harness.setattr(dg, "update", lambda *_a: (_ for _ in ()).throw(dg.DeployAbort("x", mutated=False)))
+    else:
+        host.rules[("canary", "verify", "claude+codex")] = {"ok": False, "channels": {}, "problems": [
+            {"channel": "codex", "code": "smoke", "text": "x"}]}
+        harness.setattr(dg, "rollback", lambda *_a: ["обрыв"] if failure == "rollback" else [])
+    assert dg.main([]) == 2
+    harness.setattr(dg, "_write_state", real)
+    if failure == "rollback":                                             # вернуть B руками
+        harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
+        harness.setattr(dg, "rollback", lambda *_a: [])
+        assert dg._restore_record("canary")["snapshot"] != first and dg.main(["--restore", "canary"]) == 0
+    assert len(list(dg.STATE.glob("canary-*.json"))) == 2
+    record = dg._restore_record("canary")
+    assert record["snapshot"] == first and record["unresolved"] is False
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_r6_an_outcome_that_cannot_be_recorded_changes_nothing_else(harness, monkeypatch, capsys, ok):
+    host = Host(monkeypatch, harness, hosts=("canary", "vps"))
+    real = dg._write_state
+
+    def write(name, record):
+        if name.endswith(".target") and not record["unresolved"]:
+            raise OSError("диск полон")
+        real(name, record)
+
+    harness.setattr(dg, "_write_state", write)
+    if not ok:
+        host.rules[("vps", "verify", "claude+kimi")] = {"ok": False, "channels": {}, "problems": [
+            {"channel": "kimi", "code": "smoke", "text": "x"}]}
+    assert dg.main([]) == (0 if ok else 2)
+    assert {c[0] for c in host.of("claude", "restore")} == (set() if ok else {"canary", "vps"})
+    assert "завершение не записано" in capsys.readouterr().err
+    assert dg._restore_record("canary")["unresolved"]
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_r7_no_release_without_kimi_in_the_rollout(harness, monkeypatch, capsys, ok):
+    """Публичный ZIP с непроверенным хуком Kimi достался бы любому, кто ставит его по инструкции."""
+    host, _live_now = _fleet(monkeypatch, harness)
+    touched = []
+    for name in ("build_release_artifact", "publish_release", "mark_release_latest", "mark_release_draft"):
+        harness.setattr(dg.gr, name, lambda *_a, _n=name: touched.append(_n))
+    harness.setattr(dg, "build_and_publish", lambda _pin: touched.append("publish"))
+    if not ok:
+        host.rules[("canary", "verify", "claude+codex")] = {"ok": False, "channels": {}, "problems": [
+            {"channel": "codex", "code": "tree", "text": "x"}]}
+    assert dg.main([]) == (0 if ok else 2) and touched == []
+    assert "остаётся публичным" not in capsys.readouterr().err
+    if ok:
+        assert json.loads((dg.STATE / "stable").read_text())["release"] is None
 
 
 def test_r5_only_the_outdated_channel_is_updated_and_rolled_back(harness, monkeypatch):
@@ -1896,8 +2057,8 @@ def test_r5_only_the_outdated_channel_is_updated_and_rolled_back(harness, monkey
     live["codex"].update(version="1.0.0+codex", sha="o" * 40)
     host.rules.clear()
     harness.setattr(dg, "_git_out", lambda *_a: "s" * 40)
-    assert dg.main(["--restore", "canary"]) == 0
-    assert not host.of("claude") and host.of("codex", "restore")
+    assert dg.main([]) == 0 and dg.main(["--restore", "canary"]) == 0
+    assert not host.of("claude", "restore") and host.of("codex", "restore")
 
 
 def test_r5_a_stop_right_after_the_record_does_not_roll_back(harness, monkeypatch, stop_signals):
@@ -1934,7 +2095,7 @@ def test_r5_failed_second_record_keeps_the_first(harness, monkeypatch, capsys, n
     def second_fails(*args):
         if name == "write" or str(args[1]).endswith("pending"):
             seen.append(args)
-            if len(seen) == (3 if name == "write" else 2):       # снимок, pending, pending
+            if len(seen) == (5 if name == "write" else 2):       # снимок, цель, pending, цель, pending
                 raise OSError("диск полон")
         return real(*args)
 

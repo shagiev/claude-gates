@@ -87,7 +87,7 @@ Mandatory Claude adapter ищет native/legacy/npm CLI в `~/.local/bin`,
 ## Установка и deploy в Kimi Code, Claude Code и Codex
 
 > **Kimi пока не работает:** хук блокирует любую правку в подключённых проектах. Канал снят с выкатки до
-> исправления — `docs/2026-12-30-kimi-hook-payload-design.md`.
+> исправления, новые релизы для него не публикуются — `docs/2026-12-30-kimi-hook-payload-design.md`.
 
 Kimi устанавливается только из versioned GitHub Release ZIP, не из локальной папки:
 
