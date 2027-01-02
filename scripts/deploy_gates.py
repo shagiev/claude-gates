@@ -338,6 +338,24 @@ def _spec(channels, versions, sha, tree, checks, zip_sha256=None) -> str:
 
 
 # ── шаги ───────────────────────────────────────────────────────────────────────────────────
+def _sync_dir(path):
+    """Без этого созданное или заменённое имя не переживёт крах ОС."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _make_state():
+    """Вся своя цепочка, а не только созданное сейчас: прошлый запуск мог упасть до синхронизации."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    for parent in STATE.parents:
+        if parent.stat().st_uid != os.getuid():
+            break
+        _sync_dir(parent)
+
+
 def _write_state(name: str, record: dict):
     """Атомарно: обрезанный снимок — потерянная цель отката, обрезанный `pending` — потерянный флот."""
     STATE.mkdir(parents=True, exist_ok=True)
@@ -348,6 +366,7 @@ def _write_state(name: str, record: dict):
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+    _sync_dir(STATE)
 
 
 def _write_snapshot(snap: dict) -> str:
@@ -776,7 +795,7 @@ def write_pending(status: str, pin: dict, hosts, activation_report=None):
 def _take_lock(sha: str):
     """Атомарно, а не `exists()`+`write_text()`: между проверкой и записью помещается второй
     прогон, и два деплоя с разными sha дали бы зелёный результат на расколотом флоте."""
-    STATE.mkdir(parents=True, exist_ok=True)
+    _make_state()
     try:
         fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
@@ -907,7 +926,8 @@ def main(argv=None) -> int:
                     snap = {**snap, "channels": {ch: info for ch, info in snap["channels"].items()
                                                  if ch in channels}}
                     # Перед СВОИМ update: preflight цель не вытесняет. Прежняя цель действует, пока
-                    # запись не заменена: сбой до неё ничего не меняет.
+                    # запись не заменена. Без записи (старый формат) её вытеснил бы сам новый файл.
+                    _set_target(h["id"], targets[h["id"]]["snapshot"], unresolved=False)
                     name = _write_snapshot(snap)
                     _set_target(h["id"], name, unresolved=True, previous=targets[h["id"]]["snapshot"])
                     installed[h["id"]] = name
@@ -929,9 +949,13 @@ def main(argv=None) -> int:
                       + (f"   (коммит установки иной: {', '.join(drift)} — поставка та же)"
                          if drift else ""))
             # До любого следующего шага: сбой финализации не должен оставить флот без записи (§13 R5).
-            # Остановка сразу ПОСЛЕ записи увела бы в откат, а запись утверждала бы «установлено».
+            # Флот проверен: ни остановка, ни сбой записи отсюда в откат уже не ведут, иначе запись
+            # утверждала бы «установлено» об откаченном.
             _on_stop(signal.SIG_IGN)
-            write_pending("partial-installed" if omitted else "installed", pin, hosts)
+            try:
+                write_pending("partial-installed" if omitted else "installed", pin, hosts)
+            except OSError as exc:
+                _say(f"[deploy] ⚠️ флот установлен и проверен, но не записан: {_exc_text(exc)}")
             for host, name in installed.items():
                 _resolve(host, name)
         except BaseException as exc:             # noqa: BLE001 — мимо отката не выходит ничто

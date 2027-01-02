@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import zipfile
@@ -1987,7 +1988,7 @@ def test_r6_a_failed_rollout_keeps_the_previous_target(harness, monkeypatch, fai
     real = dg._write_state
     if failure == "record":
         def write(name, record):
-            if name.endswith(".target"):
+            if name.endswith(".target") and record["unresolved"]:
                 raise OSError("диск полон")
             real(name, record)
         harness.setattr(dg, "_write_state", write)
@@ -2008,13 +2009,89 @@ def test_r6_a_failed_rollout_keeps_the_previous_target(harness, monkeypatch, fai
     assert record["snapshot"] == first and record["unresolved"] is False
 
 
+@pytest.mark.parametrize("step", [2, 4, 6])
+def test_r6_no_mutation_until_the_record_is_durable(harness, monkeypatch, step):
+    """Прежняя цель, снимок, открытая запись: каталог не синхронизирован — `update` не вызывается."""
+    host, _live_now = _fleet(monkeypatch, harness)
+    monkeypatch.setattr(dg, "_make_state", lambda: dg.STATE.mkdir(parents=True, exist_ok=True))
+    real, kinds = os.fsync, []
+
+    def fsync(fd):
+        kinds.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        if len(kinds) == step:
+            raise OSError("диск")
+        real(fd)
+
+    monkeypatch.setattr(dg.os, "fsync", fsync)
+    assert dg.main([]) == 2 and not host.of("claude", "cli")
+    assert kinds[:step] == [False, True] * (step // 2)
+
+
+def test_r6_state_directories_are_durable_even_after_a_failed_start(harness, monkeypatch, tmp_path):
+    monkeypatch.setattr(dg, "STATE", tmp_path / "a" / "b")
+    monkeypatch.setattr(dg, "LOCK", tmp_path / "a" / "b" / "lock")
+    host, _live_now = _fleet(monkeypatch, harness)
+    synced = []
+
+    def broken(path):
+        raise OSError("диск")
+
+    monkeypatch.setattr(dg, "_sync_dir", broken)
+    with pytest.raises(OSError):
+        dg.main([])
+    assert not host.of("claude", "cli") and dg.STATE.is_dir()
+    monkeypatch.setattr(dg, "_sync_dir", synced.append)          # каталоги уже видны, но не устойчивы
+    assert dg.main([]) == 0
+    assert synced[:2] == [tmp_path / "a", tmp_path]
+    assert all(p.stat().st_uid == os.getuid() for p in synced)
+
+
+@pytest.mark.parametrize("complete,code", [(True, 0), (False, 4)])
+def test_r5_an_unwritten_record_does_not_roll_back_a_verified_fleet(harness, monkeypatch, capsys,
+                                                                   complete, code):
+    host, _live_now = _fleet(monkeypatch, harness)
+    harness.setattr(dg, "activation", lambda *_a: {"complete": complete})
+    real, failed = dg._write_state, []
+
+    def write(name, record):
+        if name == "pending" and not failed:
+            failed.append(name)
+            raise OSError("диск")
+        real(name, record)
+
+    harness.setattr(dg, "_write_state", write)
+    assert dg.main([]) == code and not host.of("claude", "restore")
+    assert "но не записан" in capsys.readouterr().err
+    assert (dg.STATE / ("stable" if complete else "pending")).exists()
+    assert dg._restore_record("canary")["unresolved"] is False
+
+
+@pytest.mark.parametrize("legacy", ["canary-2025.json", None])
+def test_r6_a_crash_before_the_record_keeps_the_legacy_target(harness, monkeypatch, legacy):
+    """Первая выкатка после старого формата: обрыв между снимком и записью цели."""
+    host, _live_now = _fleet(monkeypatch, harness)
+    if legacy:
+        dg._write_state(legacy, {"host": "canary", "channels": {}})
+    real = dg._set_target
+
+    def killed(name, snapshot_name, *, unresolved, **kw):
+        if unresolved:
+            raise KeyboardInterrupt
+        real(name, snapshot_name, unresolved=unresolved, **kw)
+
+    harness.setattr(dg, "_set_target", killed)
+    assert dg.main([]) == 2 and not host.of("claude", "cli")
+    assert len(list(dg.STATE.glob("canary-2026*.json"))) == 1
+    assert dg._restore_record("canary")["snapshot"] == legacy
+
+
 @pytest.mark.parametrize("ok", [True, False])
 def test_r6_an_outcome_that_cannot_be_recorded_changes_nothing_else(harness, monkeypatch, capsys, ok):
     host = Host(monkeypatch, harness, hosts=("canary", "vps"))
     real = dg._write_state
 
     def write(name, record):
-        if name.endswith(".target") and not record["unresolved"]:
+        if name.endswith(".target") and dg._restore_record(name[:-7])["unresolved"]:   # завершение
             raise OSError("диск полон")
         real(name, record)
 
@@ -2089,13 +2166,14 @@ def test_r5_the_candidate_is_recognised_by_its_tree(harness, monkeypatch, same_t
 @pytest.mark.parametrize("name", ["write", "replace"])
 def test_r5_failed_second_record_keeps_the_first(harness, monkeypatch, capsys, name):
     Host(monkeypatch, harness)
+    monkeypatch.setattr(dg, "_make_state", lambda: dg.STATE.mkdir(parents=True, exist_ok=True))
     harness.setattr(dg.gr, "mark_release_latest", _no_latest)
     real, seen = dg.os.fsync if name == "write" else dg.os.replace, []
 
     def second_fails(*args):
         if name == "write" or str(args[1]).endswith("pending"):
             seen.append(args)
-            if len(seen) == (5 if name == "write" else 2):       # снимок, цель, pending, цель, pending
+            if len(seen) == (11 if name == "write" else 2):       # шестая запись; на каждую два fsync
                 raise OSError("диск полон")
         return real(*args)
 
