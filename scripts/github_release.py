@@ -331,13 +331,19 @@ def publish_release(artifact: dict, gh=None) -> None:
                                 verify_checksum=identity["checksum_asset"] in assets)
             _run_gh(gh, ["release", "upload", tag, *missing, "--repo", REPOSITORY])
         download_and_verify(artifact, gh=gh, draft=True)
-        artifact["first_publication"] = not _require_tag_target(artifact, tag, gh, may_be_absent=True)
-        _publish_prerelease(tag, gh)
+        if _require_tag_target(artifact, tag, gh, may_be_absent=True):
+            # Был публичным: после провала публичной проверки его нельзя было бы ни оставить, ни спрятать
+            raise ReleaseError(f"Release {tag} остаётся черновиком: его тег уже существует. "
+                               "Нужен релиз с новой версией")
+        _publish_prerelease(tag, gh)             # ответ потерян — повтор найдёт и перепроверит (§12 D6)
+        artifact["first_publication"] = True
         _require_tag_target(artifact, tag, gh)
         download_and_verify(artifact, gh=gh, draft=False)
     except ReleaseTransportError:
         raise
     except ReleaseError as exc:
+        if not artifact["first_publication"]:    # публикация не подтверждена: прятать нечего
+            raise
         try:
             mark_release_draft(artifact, gh=gh)
         except ReleaseError as draft_exc:
@@ -351,6 +357,11 @@ def _publish_prerelease(tag: str, gh) -> None:
 
 
 def mark_release_draft(artifact: dict, gh=None) -> None:
+    """Прятать можно только релиз, впервые опубликованный этим запуском: на URL прежнего может стоять
+    Kimi. Проверка здесь, а не у вызывающих, чтобы её нельзя было обойти (§13 C4)."""
+    if artifact.get("first_publication") is not True:
+        raise ReleaseError(f"Release {artifact['tag']} публиковался раньше — в draft не переводится. "
+                           "Нужен релиз с новой версией")
     _run_gh(gh or _gh, ["release", "edit", artifact["tag"], "--repo", REPOSITORY,
                         "--draft=true", "--latest=false"])
 

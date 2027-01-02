@@ -218,6 +218,12 @@ def _current_record(home: Path):
     return records[0] if records else None
 
 
+def _installed_from(record, source: Path) -> bool:
+    """Запись создана нашим POST: его источник — каталог, который больше никто не ставит."""
+    origin = (record or {}).get("originalSource")
+    return isinstance(origin, str) and os.path.realpath(origin) == os.path.realpath(source)
+
+
 def _restore_via_api(journal: dict, journal_path: Path, base: str, token: str) -> None:
     home = Path(journal["home"])
     managed = home / "plugins/managed/gates"
@@ -272,6 +278,8 @@ def _restore_via_api(journal: dict, journal_path: Path, base: str, token: str) -
     current = _current_record(home)
     if current is None:
         raise RestoreConflict("исходная запись gates отсутствует после API install")
+    if not _installed_from(current, staged):     # те же байты мог поставить кто-то другой
+        raise RestoreConflict("gates установлен не этим восстановлением — restore остановлен")
     desired = journal["gates"].get("enabled") is True
     if (current.get("enabled") is True) != desired:
         action = "enable" if desired else "disable"
@@ -780,20 +788,28 @@ def live() -> None:
             journal["phase"] = "installing"
             save_journal(journal, journal_path)
             _api(base, token, "POST", "/api/v1/plugins", {"source": str(plugin)})
-            # Кандидат фиксируется сразу: без этого любой отказ ниже не откатить через API. Но только
-            # доказанно наш: чужую параллельную установку recovery удалил бы как свою. Дайджеста мало
-            # (тот же артефакт из другого места), источник же — уникальный временный путь этого POST.
+            # Кандидат фиксируется сразу: без этого любой отказ ниже, в том числе по дайджесту, не
+            # откатить через API. Но только доказанно наш: чужую параллельную установку recovery удалил
+            # бы как свою. Владение доказывает источник — уникальный временный путь этого POST.
             candidate = snapshot(home)
             if candidate["gates"] is None:
                 raise RuntimeError("Kimi plugin установлен через API, но отсутствует в installed.json")
+            if not _installed_from(candidate["gates"], plugin):
+                raise RuntimeError("установка gates не из этой приёмки: чужой originalSource")
+            # Recovery удалит только байты, которые есть ещё где-то: в артефакте либо в готовой копии.
+            # Поэтому копия пишется ДО фазы `candidate`, а ожидаемый дайджест берётся с неё самой.
+            rejected, expected_digest = None, artifact_delivery_digest
             if candidate["managed_digest"] != artifact_delivery_digest:
-                raise RuntimeError("managed/gates не совпал с reviewed artifact digest")
-            source = candidate["gates"].get("originalSource")
-            if not isinstance(source, str) or os.path.realpath(source) != os.path.realpath(plugin):
-                raise RuntimeError(f"установка gates не из этой приёмки: originalSource={source!r}")
+                rejected = Path(tempfile.mkdtemp(prefix="rejected-", dir=journal_path.parent)) / "gates"
+                _write_tree(rejected, candidate["managed"], candidate["managed_modes"],
+                            candidate["managed_dirs"])
+                expected_digest = directory_digest(rejected)
             journal.update(phase="candidate", expected_current=candidate["gates"],
-                           expected_managed_digest=candidate["managed_digest"])
+                           expected_managed_digest=expected_digest)
             save_journal(journal, journal_path)
+            if rejected is not None:
+                raise RuntimeError("managed/gates не совпал с reviewed artifact digest; "
+                                   f"отвергнутое дерево сохранено: {rejected}")
             plugins = plugin_records(_api(base, token, "GET", "/api/v1/plugins"))
             gates = next((p for p in plugins if p["id"] == "gates"), None)
             if not gates or not gates.get("enabled") or gates.get("state") != "ok":

@@ -205,12 +205,14 @@ class FakeGh:
                        **self.release}
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
         if args[:2] == ["release", "create"]:
-            self.release = {"tagName": args[2], "assets": []}
+            self.release = {"tagName": args[2], "assets": [], "isDraft": True}
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["release", "upload"]:
             self.uploads.append(args)
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "api" and "/git/ref/tags/" in args[1]:
+            if (self.release or {}).get("isDraft", False) and not any("--draft=false" in c for c in self.calls):
+                return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
             return subprocess.CompletedProcess(args, 0, "refs/tags/v9.9.9\n", "")
         if args[0] == "api":
             return subprocess.CompletedProcess(args, 0, SHA + "\n", "")
@@ -415,6 +417,7 @@ def test_remote_agent_source_executes_and_helper_has_file(monkeypatch, tmp_path)
 def test_r38_failed_release_becomes_draft_and_full_install_becomes_latest(tmp_path):
     artifact = _artifact(tmp_path)
     calls = []
+    artifact["first_publication"] = True
     gr.mark_release_draft(artifact, gh=lambda args: calls.append(args) or
                           subprocess.CompletedProcess(args, 0, "", ""))
     gr.mark_release_latest(artifact, gh=lambda args: calls.append(args) or
@@ -1181,15 +1184,15 @@ def test_r32_gh_uses_scrubbed_environment(monkeypatch):
     assert not {"GH_HOST", "GH_CONFIG_DIR", "HTTPS_PROXY"} & set(env)
 
 
-def test_r38_download_verification_failure_marks_release_draft(tmp_path, monkeypatch):
+def test_r38_a_draft_that_fails_verification_stays_a_draft(tmp_path, monkeypatch):
     artifact = _artifact(tmp_path)
     gh = FakeGh({"tagName": "v9.9.9", "isDraft": True, "isPrerelease": True, "assets": [
         {"name": "gates-9.9.9.zip"}, {"name": "gates-9.9.9.zip.sha256"}]})
     monkeypatch.setattr(gr, "download_and_verify", lambda *args, **kwargs:
                         (_ for _ in ()).throw(gr.ReleaseError("digest mismatch")))
-    with pytest.raises(gr.ReleaseError, match="digest mismatch"):
+    with pytest.raises(gr.ReleaseError, match="^digest mismatch$"):
         gr.publish_release(artifact, gh=gh)
-    assert any(call[:2] == ["release", "edit"] and "--draft=true" in call for call in gh.calls)
+    assert not any(call[:2] == ["release", "edit"] for call in gh.calls)
 
 
 def test_r38_public_download_outage_keeps_prerelease(tmp_path, monkeypatch):
@@ -1348,6 +1351,32 @@ def test_d4_wrong_tag_after_publication_returns_to_draft(tmp_path, monkeypatch):
     assert world.log[-2:] == ["publish", "draft"] and world.release["isDraft"] is True
 
 
+def test_d4_a_first_publication_is_hidden_after_a_failed_public_check(tmp_path, monkeypatch):
+    world = ReleaseWorld(monkeypatch)
+    world.bad = {"verify-public"}
+    with pytest.raises(gr.ReleaseError):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.log[-2:] == ["verify-public", "draft"] and world.release["isDraft"] is True
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_d7_a_draft_with_an_existing_tag_is_never_published(tmp_path, monkeypatch, existing):
+    """Тег значит, что релиз уже был публичным: вернуть его безопасно в draft потом нельзя."""
+    draft = {**_public("gates-9.9.9.zip", "gates-9.9.9.zip.sha256"), "isDraft": True}
+    world = ReleaseWorld(monkeypatch, release=draft if existing else None, tag=SHA)
+    with pytest.raises(gr.ReleaseError, match="новой версией"):
+        gr.publish_release(_artifact(tmp_path), gh=world)
+    assert world.release["isDraft"] is True and not {"publish", "draft"} & set(world.log)
+
+
+@pytest.mark.parametrize("flag", [{}, {"first_publication": False}, {"first_publication": None}])
+def test_d4_draft_requires_proof_of_first_publication(tmp_path, flag):
+    calls = []
+    with pytest.raises(gr.ReleaseError, match="новой версией"):
+        gr.mark_release_draft({**_artifact(tmp_path), **flag}, gh=calls.append)
+    assert calls == []
+
+
 def test_d5_public_outage_keeps_verified_prerelease(tmp_path, monkeypatch):
     world = ReleaseWorld(monkeypatch)
 
@@ -1382,9 +1411,9 @@ def test_d7_a_public_release_is_neither_hidden_nor_changed(tmp_path, monkeypatch
     assert not {"draft", "upload", "publish"} & set(world.log)
 
 
-def test_d7_a_draft_with_a_tag_is_completed_and_trusts_the_tag(tmp_path, monkeypatch):
-    release = {**_incomplete_public(), "isDraft": True, "targetCommitish": "main"}
-    world = ReleaseWorld(monkeypatch, release=release, tag=SHA)
+def test_d7_an_incomplete_draft_is_completed_on_retry(tmp_path, monkeypatch):
+    release = {**_incomplete_public(), "isDraft": True}
+    world = ReleaseWorld(monkeypatch, release=release)
     fail = lambda args: subprocess.CompletedProcess(args, 1, "", "HTTP 502") \
         if args[:2] == ["release", "upload"] else world(args)
     with pytest.raises(gr.ReleaseError, match="502"):
@@ -1408,6 +1437,7 @@ def test_d6_lost_publish_response_is_recovered_by_a_retry(tmp_path, monkeypatch)
 
     with pytest.raises(gr.ReleaseError, match="timeout"):
         gr.publish_release(_artifact(tmp_path), gh=lost)
+    assert "draft" not in world.log
     assert world.log.index("verify-draft") < world.log.index("publish")
     gr.publish_release(_artifact(tmp_path), gh=lost)
     assert world.release["isDraft"] is False and world.log[-1] == "verify-public"
@@ -1526,8 +1556,7 @@ def test_c4_only_a_release_first_published_now_becomes_a_draft(harness, monkeypa
 
 
 @pytest.mark.parametrize("release,tag,first", [
-    (None, None, True), (None, SHA, False), ({"isDraft": True}, None, True),
-    ({"isDraft": True}, SHA, False), ({"isDraft": False}, SHA, False)])
+    (None, None, True), ({"isDraft": True}, None, True), ({"isDraft": False}, SHA, False)])
 def test_c4_first_publication_is_read_from_the_release_itself(tmp_path, monkeypatch, release, tag, first):
     full = {"tagName": "v9.9.9", "isPrerelease": True, "targetCommitish": SHA,
             "assets": [{"name": "gates-9.9.9.zip"}, {"name": "gates-9.9.9.zip.sha256"}]}

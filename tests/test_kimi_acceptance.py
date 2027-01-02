@@ -226,6 +226,28 @@ ka.recover(Path(sys.argv[3]))
     assert (managed / "old.txt").read_text() == "old"
 
 
+@pytest.mark.parametrize("phase", ["installing-original", "restoring-enabled"])
+def test_restore_never_touches_a_foreign_install_with_the_same_bytes(tmp_path, monkeypatch, phase):
+    """После удаления кандидата те же байты поставил кто-то другой: его enabled не меняем."""
+    home = tmp_path / "home"
+    registry = _registry(home)
+    managed = home / "plugins/managed/gates"
+    managed.mkdir(parents=True)
+    (managed / "old.txt").write_text("old")
+    journal = ka.snapshot(home)                                  # исходно gates выключен
+    ka._write_tree(managed.parent / ".gates-acceptance-original", journal["managed"],
+                   journal["managed_modes"], journal["managed_dirs"])
+    foreign = {"id": "gates", "root": str(managed), "enabled": True, "state": "ok",
+               "originalSource": "/чужой/путь"}
+    registry.write_text(json.dumps({"version": 1, "plugins": [foreign]}))
+    journal["phase"] = phase
+    journal_path = ka.save_journal(journal, tmp_path / "state/recovery.json")
+    monkeypatch.setattr(ka, "_api", lambda *_a: pytest.fail("чужую установку менять нельзя"))
+    with pytest.raises(ka.RestoreConflict, match="не этим восстановлением"):
+        ka.recover(journal_path)
+    assert json.loads(registry.read_text())["plugins"] == [foreign] and journal_path.is_file()
+
+
 def test_external_managed_change_after_api_restore_is_a_conflict(tmp_path):
     home = tmp_path / "home"
     _registry(home)
@@ -291,7 +313,7 @@ def _live_world(tmp_path, monkeypatch):
     monkeypatch.setattr(ka, "_install_reviewed_runner", lambda _repo, _plugin: None)
     candidate = {"id": "gates", "root": str(managed), "enabled": True, "state": "ok",
                  "commandCount": 5, "hookCount": 3}
-    before = registry.read_text()
+    installer = _fake_api(home)
 
     def api(_base, _token, method, path, body=None):
         if path == "/openapi.json":
@@ -306,20 +328,8 @@ def _live_world(tmp_path, monkeypatch):
                 "/api/v1/sessions/{session_id}/transcript/user-messages": {"get": {}},
                 "/openapi.json": {"get": {}},
             }}
-        if method == "POST" and path == "/api/v1/plugins":
-            if managed.exists():
-                ka.shutil.rmtree(managed)
-            ka.shutil.copytree(body["source"], managed)
-            original = Path(body["source"]).name == ".gates-acceptance-original"
-            candidate["originalSource"] = body["source"]
-            registry.write_text(before if original else json.dumps({"version": 1, "plugins": [candidate]}))
-            return candidate
-        if path == "/api/v1/plugins/gates:remove":
-            ka.shutil.rmtree(managed)
-            registry.write_text(json.dumps({"version": 1, "plugins": []}))
-            return {}
-        if path in ("/api/v1/plugins/gates:enable", "/api/v1/plugins/gates:disable"):
-            return {}
+        if method == "POST":
+            return installer(_base, _token, method, path, body)
         if method == "GET" and path == "/api/v1/plugins":
             return {"plugins": [candidate]}
         raise AssertionError((method, path, body))
@@ -363,7 +373,7 @@ def test_the_same_artifact_from_elsewhere_is_not_our_candidate(tmp_path, monkeyp
             posts.append(path)
         out = world.api(base, token, method, path, body)
         if method == "POST":
-            foreign = {k: v for k, v in world.candidate.items() if k != "originalSource"}
+            foreign = world.candidate
             world.registry.write_text(json.dumps({"version": 1, "plugins": [
                 {**foreign, "originalSource": source} if source else foreign]}))
         return out
@@ -372,6 +382,58 @@ def test_the_same_artifact_from_elsewhere_is_not_our_candidate(tmp_path, monkeyp
     with pytest.raises(ka.RestoreConflict, match="ручной restore"):
         ka.live()
     assert posts == ["/api/v1/plugins"] and world.managed.is_dir() and world.journal_path.is_file()
+
+
+def test_our_candidate_with_a_wrong_digest_is_rolled_back(tmp_path, monkeypatch):
+    """Источник наш, содержимое не то: возвращается исходная установка, а отвергнутое дерево (в нём
+    могла быть чужая правка) сохраняется рядом с журналом."""
+    world = _live_world(tmp_path, monkeypatch)
+    posts = []
+
+    def api(base, token, method, path, body=None):
+        out = world.api(base, token, method, path, body)
+        if method == "POST":
+            if not posts:
+                (world.managed / "drift.txt").write_text("x")
+            posts.append(path)
+        return out
+
+    monkeypatch.setattr(ka, "_api", api)
+    with pytest.raises(RuntimeError, match="reviewed artifact digest"):
+        ka.live()
+    assert "/api/v1/plugins/gates:remove" in posts
+    assert [p.name for p in world.managed.iterdir()] == ["old.txt"] and not world.journal_path.exists()
+    (saved,) = world.journal_path.parent.glob("rejected-*/gates")
+    assert (saved / "drift.txt").read_text() == "x" and (saved / ".kimi-plugin/plugin.json").is_file()
+
+
+@pytest.mark.parametrize("failure", ["copy", "late-edit"])
+def test_a_tree_without_an_exact_copy_is_never_removed(tmp_path, monkeypatch, failure):
+    """Копия не записалась либо файл изменился после неё: удалять дерево нельзя, журнал остаётся."""
+    world = _live_world(tmp_path, monkeypatch)
+    posts = []
+
+    def api(base, token, method, path, body=None):
+        out = world.api(base, token, method, path, body)
+        if method == "POST":
+            posts.append(path)
+            (world.managed / "drift.txt").write_text("first")
+        return out
+
+    real = ka._write_tree
+
+    def write_tree(root, *args):
+        if failure == "copy":
+            raise OSError("диск полон")
+        real(root, *args)
+        (world.managed / "drift.txt").write_text("second")
+
+    monkeypatch.setattr(ka, "_api", api)
+    monkeypatch.setattr(ka, "_write_tree", write_tree)
+    with pytest.raises(ka.RestoreConflict):
+        ka.live()
+    assert posts == ["/api/v1/plugins"] and world.journal_path.is_file()
+    assert (world.managed / "drift.txt").read_text() == ("first" if failure == "copy" else "second")
 
 
 def test_a_parallel_install_is_never_removed_as_our_candidate(tmp_path, monkeypatch):
@@ -384,6 +446,8 @@ def test_a_parallel_install_is_never_removed_as_our_candidate(tmp_path, monkeypa
         out = world.api(base, token, method, path, body)
         if method == "POST":
             (world.managed / "parallel.txt").write_text("keep")
+            world.registry.write_text(json.dumps({"version": 1, "plugins": [
+                {**world.candidate, "originalSource": "/чужой/путь"}]}))
         return out
 
     monkeypatch.setattr(ka, "_api", api)
